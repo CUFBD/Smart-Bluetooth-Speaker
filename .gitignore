@@ -1,0 +1,56 @@
+#
+# NOTE! Don't add files that are generated in specific
+# subdirectories here. Add them in the ".gitignore" file
+# in that subdirectory instead.
+#
+# NOTE! Please use 'git ls-files -i --exclude-standard'
+# command after changing this file, to see if there are
+# any tracked files which get ignored after the change.
+#
+# Normal rules
+#
+/build
+
+# AI Context
+.cobridge
+
+# .traerules
+.traerules
+
+# .cursorrules
+.cursorrules
+
+# GitHub Copilot Instructions
+.github/copilot-instructions.md
+
+# Antigravity Rules
+.agents/rules/system.md
+
+# Claude Code Rules
+CLAUDE.md
+
+# Codex Rules
+AGENTS.md
+
+!/AGENTS.md
+
+/lvgl
+/platform/*/lib
+/component/bt_audio/lib
+/external_libs/webrtc_apm/build*/
+/external_libs/webrtc_apm/t113_neon_libs
+/external_libs/webrtc_apm/subprojects/packagecache/
+*.o
+*.a
+*.so*
+*.debug
+*.log
+*.bak
+*.pcm
+*.sqsh
+*.cfg
+*.pem
+*.key
+*.conf
+.env*
+__pycache__/
