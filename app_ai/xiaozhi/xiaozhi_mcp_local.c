@@ -168,25 +168,24 @@ static cJSON *handle_tool_call(const char *tool_name, const cJSON *args)
         const cJSON *act_item = args ? cJSON_GetObjectItem(args, "action") : NULL;
         const char *act = (act_item && cJSON_IsString(act_item)) ? act_item->valuestring : "";
 
-        /* 播放/上下曲延迟到本轮 AI TTS 播报完毕后再下发，避免新歌提前响起与 AI 回答重叠混音 */
+        /* 由 app_bt 按收到的顺序统一处理 UI 和语音指令 */
         if (strcmp(act, "play") == 0) {
-            xiaozhi_audio_set_deferred_bt_cmd(BT_CMD_PLAY);
+            xz_ipc_send_bt_cmd(BT_CMD_PLAY);
             xiaozhi_audio_set_focus_policy(FOCUS_FORCE_PLAY);
             return make_tool_text_result("将在语音回复结束后立即为您恢复蓝牙音乐播放", false);
         }
         if (strcmp(act, "pause") == 0) {
             xz_ipc_send_bt_cmd(BT_CMD_PAUSE);
-            xiaozhi_audio_set_deferred_bt_cmd(0);
             xiaozhi_audio_set_focus_policy(FOCUS_STAY_PAUSED);
             return make_tool_text_result("已暂停蓝牙音乐播放", false);
         }
         if (strcmp(act, "next") == 0) {
-            xiaozhi_audio_set_deferred_bt_cmd(BT_CMD_NEXT);
+            xz_ipc_send_bt_cmd(BT_CMD_NEXT);
             xiaozhi_audio_set_focus_policy(FOCUS_FORCE_PLAY);
             return make_tool_text_result("将在语音回复结束后立即切换到下一首歌曲", false);
         }
         if (strcmp(act, "prev") == 0) {
-            xiaozhi_audio_set_deferred_bt_cmd(BT_CMD_PREV);
+            xz_ipc_send_bt_cmd(BT_CMD_PREV);
             xiaozhi_audio_set_focus_policy(FOCUS_FORCE_PLAY);
             return make_tool_text_result("将在语音回复结束后立即切换到上一首歌曲", false);
         }

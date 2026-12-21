@@ -27,7 +27,7 @@ typedef enum {
     IPC_BT_POS,             /* app_bt -> UI: 当前进度毫秒与总时长毫秒 */
     IPC_BT_CMD,             /* UI/AI  -> app_bt: 播放/暂停/上下曲/音量/断开/可发现 */
     IPC_AI_FOCUS_ACQUIRE,   /* app_ai -> app_bt: 请求抢占音频焦点 (seq) */
-    IPC_BT_FOCUS_ACK,       /* app_bt -> app_ai: 确认已暂停/释放声卡 (seq, arg1=was_playing) */
+    IPC_BT_FOCUS_ACK,       /* app_bt -> app_ai: 确认已降低音乐音量 (seq, arg1=was_playing) */
     IPC_AI_FOCUS_RELEASE,   /* app_ai -> app_bt: 归还焦点 (seq, arg1=xz_focus_policy_t) */
     IPC_UI_MANUAL_WAKE,     /* UI     -> app_ai: 屏幕一键唤醒或打断当前播报 */
     IPC_UI_KWS_MODE,        /* UI     -> app_ai: arg1=1 放歌期关闭离线唤醒; 0 严格词表 */
@@ -78,6 +78,7 @@ typedef struct {
 } xz_ipc_msg_t;
 
 int  xz_ipc_init(xz_ep_t self_ep);
+/* Stop and join the single receiver before destroying its borrowed fd. */
 void xz_ipc_destroy(void);
 int  xz_ipc_fd(void);
 int  xz_ipc_send(xz_ep_t dst, const xz_ipc_msg_t *msg);

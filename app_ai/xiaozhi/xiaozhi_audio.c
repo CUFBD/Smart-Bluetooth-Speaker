@@ -98,14 +98,13 @@ static volatile int g_capture_drain_pending = 0;
 static volatile int g_playback_flush_pending = 0;
 
 /* 音频焦点与蓝牙协同状态 */
-static volatile int g_bt_streaming = 0;
+static _Atomic int g_bt_streaming = 0;
 static volatile int g_kws_disable_on_bt = 0;
-static volatile int g_focus_held = 0;
-static volatile uint32_t g_focus_seq = 0;
-static volatile uint32_t g_focus_ack_seq = 0;
-static volatile int g_bt_was_playing = 0;
-static volatile xz_focus_policy_t g_turn_focus_policy = FOCUS_RESUME_AUTO;
-static volatile int g_deferred_bt_cmd = 0;
+static _Atomic int g_focus_held = 0;
+static _Atomic uint32_t g_focus_seq = 0;
+static _Atomic uint32_t g_focus_ack_seq = 0;
+static _Atomic int g_bt_was_playing = 0;
+static _Atomic xz_focus_policy_t g_turn_focus_policy = FOCUS_RESUME_AUTO;
 static volatile int g_followup_active = 0;
 static volatile uint64_t g_followup_deadline_ms = 0;
 
@@ -358,11 +357,6 @@ void xiaozhi_audio_focus_keepalive(void)
     (void)xz_ipc_send(XZ_EP_BT, &msg);
 }
 
-void xiaozhi_audio_set_deferred_bt_cmd(int cmd)
-{
-    g_deferred_bt_cmd = cmd;
-}
-
 static void acquire_audio_focus_and_flush_mic(void)
 {
     uint32_t seq = ++g_focus_seq;
@@ -396,22 +390,14 @@ static void acquire_audio_focus_and_flush_mic(void)
 static void release_audio_focus_now(void)
 {
     g_followup_active = 0;
-    int pending_cmd = g_deferred_bt_cmd;
-    g_deferred_bt_cmd = 0;
 
     if (g_focus_held) {
         xz_ipc_msg_t rel;
         memset(&rel, 0, sizeof(rel));
         rel.type = IPC_AI_FOCUS_RELEASE;
         rel.seq  = g_focus_seq;
-        /* 延迟命令由下面的单独消息执行，避免重复 PLAY。 */
-        rel.arg1 = pending_cmd ? (int32_t)FOCUS_STAY_PAUSED : (int32_t)g_turn_focus_policy;
+        rel.arg1 = (int32_t)g_turn_focus_policy;
         (void)xz_ipc_send(XZ_EP_BT, &rel);
-    }
-
-    if (pending_cmd > 0) {
-        usleep(40 * 1000);
-        xz_ipc_send_bt_cmd((xz_bt_cmd_t)pending_cmd);
     }
 
     g_focus_held = 0;
@@ -1101,7 +1087,6 @@ static void *audio_process_thread(void *arg)
                     g_is_speaking = 0;
                     g_tts_net_eof = 0;
                     g_followup_active = 0;
-                    g_deferred_bt_cmd = 0;
                     g_turn_focus_policy = FOCUS_RESUME_AUTO;
                     xiaozhi_audio_clear_play_buffer();
                     g_playback_flush_pending = 1;

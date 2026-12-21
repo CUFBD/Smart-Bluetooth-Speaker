@@ -18,7 +18,7 @@
 | 入口 | 职责 | 修改时要保护的行为 |
 | --- | --- | --- |
 | `app/main.c`、`app/ui/page_smart_speaker.c` | `demo`，LVGL 主线程渲染 | 1424×280，黑胶中心悬浮球只开关局部对话窗。保留主页和蓝牙播控。无手动唤醒或打断，不引入 Qt。 |
-| `app_bt/main.c`、`component/bt_audio/` | `app_bt`，A2DP、AVRCP 和音频焦点 | 对话时音乐继续播放并降低音量。最后一条用户指令优先，释放焦点时尊重暂停、切歌和音量变化。 |
+| `app_bt/main.cpp`、`component/bt_audio/` | `app_bt`，A2DP、AVRCP 和音频焦点 | 对话时音乐继续播放并降低音量。最后一条用户指令优先，释放焦点时尊重暂停、切歌和音量变化。 |
 | `app_ai/main.c`、`app_ai/xiaozhi/`、`app_ai/kws/` | `app_ai`，采播、唤醒、VAD、对话和网络 | 保留 Hello Computer、语音打断、旧播报尾包处理、超时恢复及断线清理。 |
 | `component/ipc/ipc.h` | 三进程 Unix 域数据报协议 | 保持已有消息编号、结构布局和字段语义，保留废弃编号。C 和 C++ 进程要能混跑。 |
 
@@ -41,8 +41,10 @@ set -eu
 out=$(mktemp -d)
 gcc -std=gnu11 -Wall -Wextra -Werror tools/test_t113_mix_ref.c -o "$out/mix"
 "$out/mix"
-gcc -std=gnu11 -Wall -Wextra -ffunction-sections -fdata-sections \
-  -Icomponent/ipc -Icomponent/bt_audio tools/repro_bt_focus.c \
+g++ -std=c++17 -Wall -Wextra tools/lab_ipc.cpp -pthread -o "$out/ipc"
+"$out/ipc"
+g++ -std=c++17 -Wall -Wextra -ffunction-sections -fdata-sections \
+  -Icomponent/ipc -Icomponent/bt_audio tools/repro_bt_focus.cpp \
   -pthread -Wl,--gc-sections,--wrap=open -o "$out/focus"
 "$out/focus"
 ```

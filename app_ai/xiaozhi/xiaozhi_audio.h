@@ -23,7 +23,6 @@ void xiaozhi_audio_set_bt_streaming(int streaming);
 void xiaozhi_audio_set_kws_disable_on_bt(int disable);
 void xiaozhi_audio_set_focus_policy(int policy);
 void xiaozhi_audio_focus_keepalive(void);
-void xiaozhi_audio_set_deferred_bt_cmd(int cmd);
 
 
 extern volatile int g_is_speaking;

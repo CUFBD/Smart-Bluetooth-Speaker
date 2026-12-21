@@ -11,7 +11,7 @@
 #define XZ_SOCK_UI "./ui.sock"
 #define XZ_SOCK_BT "./bt.sock"
 #define XZ_SOCK_AI "./ai.sock"
-#include "../component/ipc/ipc.c"
+#include "../component/ipc/ipc.cpp"
 
 /* 只用管道传递“可以开始”的通知。暂停命令仍走项目的 Unix 域套接字。 */
 static int receiver(int ready)
@@ -23,7 +23,7 @@ static int receiver(int ready)
         return 1;
     }
     close(ready);
-    xz_ipc_msg_t msg = {0};
+    xz_ipc_msg_t msg = {};
     int rc = xz_ipc_poll_recv(&msg, 2000);
     printf("[BT pid=%ld] recv=%d sender=%u type=%u arg1=%d\n",
            (long)getpid(), rc, msg.sender, msg.type, msg.arg1);
@@ -36,12 +36,48 @@ static int send_pause(const char *phase, int expected)
 {
     if (xz_ipc_init(XZ_EP_UI) != 0)
         return 1;
-    xz_ipc_msg_t cmd = {.type = IPC_BT_CMD, .arg1 = BT_CMD_PAUSE};
+    xz_ipc_msg_t cmd{};
+    cmd.type = IPC_BT_CMD;
+    cmd.arg1 = BT_CMD_PAUSE;
     int rc = xz_ipc_send(XZ_EP_BT, &cmd);
     printf("[UI pid=%ld] %s: send=%d (expected %d)\n",
            (long)getpid(), phase, rc, expected);
     xz_ipc_destroy();
     return rc != expected;
+}
+
+static int lifecycle()
+{
+    if (xz_ipc_init(XZ_EP_AI) || xz_ipc_init(XZ_EP_AI) || xz_ipc_init(XZ_EP_UI) != -1)
+        return 1;
+    {
+        Endpoint duplicate(XZ_EP_AI);
+        if (duplicate.start()) return 1;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, XZ_SOCK_AI);
+    auto *sa = reinterpret_cast<sockaddr *>(&addr);
+    char data[sizeof(xz_ipc_msg_t)+1];
+    memset(data, 'x', sizeof(data));
+    xz_ipc_msg_t m{};
+    for (size_t len : {sizeof(m)-1, sizeof(m)+1, sizeof(m)}) {
+        if (sendto(xz_ipc_fd(), data, len, 0, sa, sizeof(addr)) != (ssize_t)len ||
+            xz_ipc_poll_recv(&m, 100) != (len == sizeof(m) ? 1 : -1))
+            return 1;
+    }
+    if (m.text[sizeof(m.text)-1] || xz_ipc_poll_recv(&m, 1)) return 1;
+    if (unlink(XZ_SOCK_AI)) return 1;
+    {
+        UniqueFd stale(socket(AF_UNIX, SOCK_DGRAM, 0));
+        if (bind(stale.get(), sa, sizeof(addr))) return 1;
+        xz_ipc_destroy();
+        if (access(XZ_SOCK_AI, F_OK)) return 1;
+    }
+    if (xz_ipc_init(XZ_EP_AI)) return 1;
+    xz_ipc_destroy();
+    xz_ipc_destroy();
+    return xz_ipc_fd() != -1 || access(XZ_SOCK_AI, F_OK) == 0;
 }
 
 static int experiment(void)
@@ -79,7 +115,7 @@ int main(void)
         perror("private directory");
         return 1;
     }
-    int failed = experiment();
+    int failed = lifecycle() || experiment();
     if (chdir("/") != 0 || rmdir(dir) != 0) {
         perror("cleanup");
         return 1;

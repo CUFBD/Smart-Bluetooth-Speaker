@@ -3,6 +3,12 @@
 
 int main(void)
 {
+    const char *sum = "b4430000-b443f000 rw-s 00000000 00:01 22 /SYSV00000458 (deleted)";
+    assert(mix_mapping(sum, MIX_KEY, 22));
+    assert(!mix_mapping(sum, MIX_KEY, 23));
+    assert(!mix_mapping(sum, MIX_KEY - 1, 22));
+    assert(!mix_mapping("0-1 r--s 00000000 00:01 22 /SYSV00000458", MIX_KEY, 22));
+    assert(!mix_mapping("0-1 rw-s 00000000 00:01 22 /tmp/file", MIX_KEY, 22));
     int32_t buf[MIX_FRAMES * 2] = {0};
     int16_t out[160];
     mix_ref_t m = {.sum = buf, .cursor = MIX_FRAMES - 1};

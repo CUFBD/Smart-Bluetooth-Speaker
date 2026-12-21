@@ -67,6 +67,33 @@ rebase:
     m->syncs++;
 }
 
+/* dmix can keep its sum segment across a PCM reopen with a new control
+ * segment. In that case require both writable ALSA mappings in this process.
+ * Our own read-only AEC attachment must never qualify. */
+static int mix_mapping(const char *line, int key, int id)
+{
+    unsigned mapped_key;
+    int mapped_id;
+    return sscanf(line, "%*s rw-s %*s %*s %d /SYSV%x", &mapped_id, &mapped_key) == 2 &&
+           mapped_id == id && mapped_key == (unsigned)key;
+}
+
+static int mix_local_pair(int ctl, int id)
+{
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps) return 0;
+    char line[256];
+    int control = 0, sum = 0;
+    while (fgets(line, sizeof(line), maps)) {
+        if (!strstr(line, "/SYSV")) continue;
+        control |= mix_mapping(line, MIX_KEY - 1, ctl);
+        sum |= mix_mapping(line, MIX_KEY, id);
+        if (control && sum) break;
+    }
+    fclose(maps);
+    return control && sum;
+}
+
 static int mix_align(mix_ref_t *m, size_t pending)
 {
     char buf[512];
@@ -77,7 +104,9 @@ static int mix_align(mix_ref_t *m, size_t pending)
         int ctl = shmget(MIX_KEY - 1, 1, 0400);
         mix_close(m);
         if (ctl < 0 || shmctl(ctl, IPC_STAT, &control) || control.shm_segsz != 488 ||
-            shmctl(id, IPC_STAT, &ds) || ds.shm_cpid != control.shm_cpid || ds.shm_perm.cuid != geteuid() ||
+            shmctl(id, IPC_STAT, &ds) || ds.shm_perm.cuid != geteuid() ||
+            control.shm_perm.cuid != geteuid() ||
+            (ds.shm_cpid != control.shm_cpid && !mix_local_pair(ctl, id)) ||
             ds.shm_segsz != MIX_FRAMES * 2 * sizeof(int32_t) ||
             !mix_read_info(DMIX_PCM "hw_params", buf) ||
             !strstr(buf, "format: S16_LE\n") || !strstr(buf, "channels: 2\n") ||

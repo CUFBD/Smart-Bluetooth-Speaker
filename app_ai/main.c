@@ -31,7 +31,7 @@ xiaozhi_client_t g_client;
 xiaozhi_client_t *g_client_instance = &g_client;
 
 volatile const char *g_debug_marker = "START";
-static volatile int g_running = 1;
+static _Atomic int g_running = 1;
 int g_ignore_audio = 0;
 
 static pthread_t g_ipc_rx_th;
@@ -205,12 +205,6 @@ int main(void)
     if (ipc_init() != 0)
         return -1;
 
-    if (pthread_create(&g_ipc_rx_th, NULL, ai_ipc_rx_thread, NULL) == 0)
-        g_ipc_rx_started = 1;
-
-    /* app_ai 可能比 app_bt 晚启动，主动要一份 BT 当前状态，避免 g_bt_streaming 一直误判为 0 */
-    xz_ipc_request_sync();
-
     if (xiaozhi_audio_init() != 0) {
         ipc_destroy();
         return -1;
@@ -221,6 +215,17 @@ int main(void)
         ipc_destroy();
         return -1;
     }
+
+    if (pthread_create(&g_ipc_rx_th, NULL, ai_ipc_rx_thread, NULL) == 0)
+        g_ipc_rx_started = 1;
+    else {
+        fprintf(stderr, "[IPC] receiver startup failed\n");
+        exit_code = -1;
+        goto cleanup;
+    }
+
+    /* app_ai 可能比 app_bt 晚启动，主动要一份 BT 当前状态，避免 g_bt_streaming 一直误判为 0 */
+    xz_ipc_request_sync();
 
     g_client.callbacks.on_state_change = on_state_change;
     g_client.callbacks.on_stt          = on_stt;
