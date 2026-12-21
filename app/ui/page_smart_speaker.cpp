@@ -1,71 +1,49 @@
 /* LVGL speaker dashboard, 1424 x 280 */
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include "color_conf.h"
+extern "C" {
 #include "device_data.h"
 #include "font_conf.h"
 #include "image_conf.h"
 #include "ipc.h"
 #include "lvgl.h"
 #include "page_conf.h"
+}
 
-/* ======== 全局跨页持久状态镜像（切页不丢状态、零堆分配） ======== */
-static pthread_mutex_t g_ui_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct {
-    uint8_t connected;
-    uint8_t discoverable;
-    uint8_t streaming;
-    uint8_t vol_pct;
-    int32_t play_state; /* 1=播放中, 2=暂停, 0=停止 */
-    int32_t pos_ms;
-    int32_t len_ms;
-    int32_t kws_disable_on_bt;
-    char    peer_name[64];
-    char    title[256];
-    char    artist[128];
-    char    album[128];
-    char    ai_status[128];
-    char    asr_text[512];
-    char    llm_text[2048];
-} g_state = {
-    .discoverable = 1,
-    .vol_pct = 75,
-    .ai_status = "等待唤醒",
-};
+#include "speaker_state.hpp"
 
-static int g_bus_started = 0;
-static volatile int g_ui_dirty = 1;
+// Owned by the LVGL thread. The IPC timer stays alive across page switches.
+static SpeakerState g_state;
 static int g_page_active = 0;
-static lv_timer_t *g_sync_timer = NULL;
+static lv_timer_t *ipc_timer = nullptr;
 
-/* ======== 页面局部 LVGL 控件指针（退出页面时全部置 NULL） ======== */
+/* ======== 页面局部 LVGL 控件指针（退出页面时全部置 nullptr） ======== */
 static lv_style_t com_style;
-static lv_obj_t *lbl_bt_badge     = NULL;
+static lv_obj_t *lbl_bt_badge     = nullptr;
 
-static lv_obj_t *lbl_kws_mode     = NULL;
-static lv_obj_t *btn_kws_mode     = NULL;
+static lv_obj_t *lbl_kws_mode     = nullptr;
+static lv_obj_t *btn_kws_mode     = nullptr;
 
-static lv_obj_t *lbl_track_meta   = NULL;
-static lv_obj_t *lbl_track_title   = NULL;
-static lv_obj_t *lbl_time_cur     = NULL;
-static lv_obj_t *lbl_time_tot     = NULL;
-static lv_obj_t *bar_song_prog    = NULL;
-static lv_obj_t *lbl_vol_val      = NULL;
-static lv_obj_t *lbl_btn_play_ico = NULL;
+static lv_obj_t *lbl_track_meta   = nullptr;
+static lv_obj_t *lbl_track_title   = nullptr;
+static lv_obj_t *lbl_time_cur     = nullptr;
+static lv_obj_t *lbl_time_tot     = nullptr;
+static lv_obj_t *bar_song_prog    = nullptr;
+static lv_obj_t *lbl_vol_val      = nullptr;
+static lv_obj_t *lbl_btn_play_ico = nullptr;
 
 static lv_obj_t *ai_orb;
 static lv_obj_t *player_body, *transport, *pair_button;
-static lv_obj_t *dot_ai_state     = NULL;
-static lv_obj_t *lbl_ai_status    = NULL;
-static lv_obj_t *box_chat_scroll  = NULL;
-static lv_obj_t *lbl_chat_user    = NULL;
-static lv_obj_t *lbl_chat_ai      = NULL;
-static lv_obj_t *lbl_bt_action    = NULL;
+static lv_obj_t *dot_ai_state     = nullptr;
+static lv_obj_t *lbl_ai_status    = nullptr;
+static lv_obj_t *box_chat_scroll  = nullptr;
+static lv_obj_t *lbl_chat_user    = nullptr;
+static lv_obj_t *lbl_chat_ai      = nullptr;
+static lv_obj_t *lbl_bt_action    = nullptr;
 
 static void obj_font_set(lv_obj_t *obj, int type, uint16_t weight)
 {
@@ -81,32 +59,21 @@ static void fmt_mmss(char *buf, size_t sz, int ms)
     snprintf(buf, sz, "%02d:%02d", s / 60, s % 60);
 }
 
-/* ======== 主线程安全 UI 渲染（由重入合并的 lv_async_call 驱动） ======== */
-static void render_from_snapshot(void)
+static void render_from_snapshot()
 {
-    if (!g_page_active)
-        return;
-
-    pthread_mutex_lock(&g_ui_lock);
-    uint8_t pairing   = g_state.discoverable;
-    uint8_t conn      = g_state.connected;
-    uint8_t streaming = g_state.streaming;
-    uint8_t vol_pct   = g_state.vol_pct;
-    int32_t pstate    = g_state.play_state;
-    int32_t pos_ms    = g_state.pos_ms;
-    int32_t len_ms    = g_state.len_ms;
-    int32_t kws_off   = g_state.kws_disable_on_bt;
-
-    char peer[64], title[256], artist[128], album[128];
-    char ai_st[128], asr[512], llm[2048];
-    snprintf(peer,   sizeof(peer),   "%s", g_state.peer_name);
-    snprintf(title,  sizeof(title),  "%s", g_state.title);
-    snprintf(artist, sizeof(artist), "%s", g_state.artist);
-    snprintf(album,  sizeof(album),  "%s", g_state.album);
-    snprintf(ai_st,  sizeof(ai_st),  "%s", g_state.ai_status);
-    snprintf(asr,    sizeof(asr),    "%s", g_state.asr_text);
-    snprintf(llm,    sizeof(llm),    "%s", g_state.llm_text);
-    pthread_mutex_unlock(&g_ui_lock);
+    if (!g_page_active) return;
+    const auto &s = g_state;
+    const bool conn = s.connected;
+    const auto &peer = s.peer_name;
+    const auto &title = s.title;
+    const auto &artist = s.artist;
+    const auto &album = s.album;
+    const auto &ai_st = s.ai_status;
+    const auto &asr = s.asr_text;
+    const auto &llm = s.llm_text;
+    const bool kws_off = s.kws_disable_on_bt;
+    const int pos_ms = conn ? s.pos_ms : 0;
+    const int len_ms = conn ? s.len_ms : 0;
 
     if (conn) {
         lv_label_set_text_fmt(lbl_bt_badge, "已连接   %s", peer[0] ? peer : "蓝牙音频");
@@ -115,7 +82,7 @@ static void render_from_snapshot(void)
         lv_obj_clear_flag(lbl_vol_val, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(pair_button, LV_OBJ_FLAG_HIDDEN);
     } else {
-        lv_label_set_text(lbl_bt_badge, pairing ? "蓝牙可发现" : "蓝牙未连接");
+        lv_label_set_text(lbl_bt_badge, s.discoverable ? "蓝牙可发现" : "蓝牙未连接");
         lv_obj_add_flag(transport, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lv_obj_get_parent(lbl_bt_action), LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_vol_val, LV_OBJ_FLAG_HIDDEN);
@@ -124,11 +91,11 @@ static void render_from_snapshot(void)
     lv_label_set_text(lbl_kws_mode, kws_off ? "放歌唤醒   关" : "放歌唤醒   开");
     lv_obj_set_style_bg_color(btn_kws_mode, lv_color_hex(kws_off ? 0x424756 : 0x29534F), 0);
     lv_label_set_text(lbl_track_title, !conn ? "连接蓝牙，开始听歌" :
-                      title[0] ? title : (pstate == 1 || streaming) ? "正在播放" : "音乐已暂停");
+                      title[0] ? title : s.playing() ? "正在播放" : "音乐已暂停");
     if (!conn) lv_label_set_text(lbl_track_meta, "在手机蓝牙列表中选择  XIAOZHI_SPEAKER");
     else if (artist[0] && album[0]) lv_label_set_text_fmt(lbl_track_meta, "%s  ·  %s", artist, album);
     else lv_label_set_text(lbl_track_meta, artist[0] ? artist : album[0] ? album : "蓝牙音频");
-    if (!conn) pos_ms = len_ms = 0;
+
 
     if (lbl_time_cur && lbl_time_tot && bar_song_prog) {
         char c_str[16], t_str[16];
@@ -136,18 +103,14 @@ static void render_from_snapshot(void)
         fmt_mmss(t_str, sizeof(t_str), len_ms);
         lv_label_set_text(lbl_time_cur, c_str);
         lv_label_set_text(lbl_time_tot, t_str);
-        int prog = (len_ms > 0) ? (int)((int64_t)pos_ms * 100 / len_ms) : 0;
-        if (prog < 0) prog = 0;
-        if (prog > 100) prog = 100;
-        lv_bar_set_value(bar_song_prog, prog, LV_ANIM_OFF);
+        lv_bar_set_value(bar_song_prog, s.progress(), LV_ANIM_OFF);
     }
 
     if (lbl_vol_val)
-        lv_label_set_text_fmt(lbl_vol_val, "音量 %u%%", (unsigned)vol_pct);
+        lv_label_set_text_fmt(lbl_vol_val, "音量 %u%%", static_cast<unsigned>(s.vol_pct));
 
     if (lbl_btn_play_ico) {
-        int is_playing = (pstate == 1 || streaming != 0);
-        lv_label_set_text(lbl_btn_play_ico, is_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+        lv_label_set_text(lbl_btn_play_ico, s.playing() ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
     }
 
     /* Match the orb glow to the dialog status. */
@@ -163,7 +126,7 @@ static void render_from_snapshot(void)
 
     const char *question = asr[0] ? asr : "说出唤醒词";
     const char *answer = llm[0] ? llm : asr[0] ? "" : "Hello Computer";
-    if (!asr[0] && streaming && kws_off) {
+    if (!asr[0] && s.streaming && kws_off) {
         question = "音乐播放中";
         answer = "放歌唤醒已关闭";
     }
@@ -178,171 +141,70 @@ static void render_from_snapshot(void)
         lv_label_set_text(lbl_bt_action, conn ? "断开蓝牙" : "蓝牙配对");
 }
 
-static void ui_poll_timer_cb(lv_timer_t *timer)
+static void ui_poll_timer_cb(lv_timer_t *)
 {
-    (void)timer;
-    if (!g_page_active || !g_ui_dirty)
-        return;
-    g_ui_dirty = 0;
-    render_from_snapshot();
-}
-
-static void schedule_ui_refresh(void)
-{
-    /* IPC 后台线程仅置脏标志，绝不跨线程调用非线程安全的 lv_mem_alloc / lv_timer_create */
-    g_ui_dirty = 1;
-}
-
-/* ======== 全局单实例 IPC 接收线程 ======== */
-static void append_llm_stream(const char *part)
-{
-    if (!part || !part[0])
-        return;
-    const char *prefix = "小智：";
-    size_t plen = strlen(prefix);
-    const char *cur_body = (strncmp(g_state.llm_text, prefix, plen) == 0)
-                           ? (g_state.llm_text + plen) : g_state.llm_text;
-    size_t cur_len = strlen(cur_body);
-    size_t new_len = strlen(part);
-
-    if (cur_len > 0 && new_len >= cur_len && strncmp(part, cur_body, cur_len) == 0) {
-        snprintf(g_state.llm_text, sizeof(g_state.llm_text), "小智：%s", part);
-    } else if (cur_len >= new_len && strcmp(cur_body + cur_len - new_len, part) == 0) {
-        return;
-    } else if (cur_len == 0) {
-        snprintf(g_state.llm_text, sizeof(g_state.llm_text), "小智：%s", part);
-    } else {
-        size_t total_len = strlen(g_state.llm_text);
-        if (total_len + new_len + 1 < sizeof(g_state.llm_text))
-            strcat(g_state.llm_text, part);
-    }
-}
-
-static void *ui_ipc_rx_thread(void *arg)
-{
-    (void)arg;
-    while (1) {
-        xz_ipc_msg_t msg;
-        if (xz_ipc_poll_recv(&msg, 500) <= 0)
-            continue;
-
-        pthread_mutex_lock(&g_ui_lock);
-        switch (msg.type) {
-        case IPC_BT_STATE:
-            g_state.connected    = msg.connected;
-            g_state.discoverable = msg.discoverable;
-            g_state.streaming    = msg.streaming;
-            g_state.vol_pct      = msg.vol_pct;
-            g_state.play_state   = msg.arg2;
-            snprintf(g_state.peer_name, sizeof(g_state.peer_name), "%s", msg.peer_name);
-            /* 同步到全局 device_state 供时钟主页右上角蓝牙图标直接读取 */
-            get_device_state()->ble_mesh_state = msg.connected ? CONNECT : DISCONNECT;
-            break;
-
-        case IPC_BT_TRACK:
-            snprintf(g_state.title,  sizeof(g_state.title),  "%s", msg.text);
-            snprintf(g_state.artist, sizeof(g_state.artist), "%s", msg.artist);
-            snprintf(g_state.album,  sizeof(g_state.album),  "%s", msg.album);
-            if (msg.arg2 > 0 || !g_state.connected)
-                g_state.len_ms = msg.arg2;
-            break;
-
-        case IPC_BT_POS:
-            g_state.pos_ms = msg.arg1;
-            if (msg.arg2 > 0)
-                g_state.len_ms = msg.arg2;
-            break;
-
-        case IPC_AI_TEXT:
-            if (msg.seq == AI_TEXT_STATUS) {
-                snprintf(g_state.ai_status, sizeof(g_state.ai_status), "%s", msg.text);
-            } else if (msg.seq == AI_TEXT_ASR) {
-                snprintf(g_state.asr_text, sizeof(g_state.asr_text), "你：%s", msg.text);
-                g_state.llm_text[0] = '\0';
-            } else if (msg.seq == AI_TEXT_LLM) {
-                append_llm_stream(msg.text);
-            }
-            break;
-
-        case IPC_SYS_HW_SYNC:
+    // Bound work per tick so a burst of position events cannot starve touch.
+    xz_ipc_msg_t msg{};
+    bool changed = false;
+    for (int i = 0; i < 16 && xz_ipc_recv(&msg) == 1; ++i) {
+        if (msg.type == IPC_SYS_HW_SYNC) {
             if (msg.arg1 >= 0 && msg.arg1 <= 100)
                 get_device_state()->volume_value = msg.arg1;
             if (msg.arg2 >= 0 && msg.arg2 <= 100)
                 get_device_state()->brightness_value = msg.arg2;
-            break;
-
-        default:
-            break;
+            continue;
         }
-        pthread_mutex_unlock(&g_ui_lock);
-
-        schedule_ui_refresh();
+        if (msg.type == IPC_BT_STATE)
+            get_device_state()->ble_mesh_state = msg.connected ? CONNECT : DISCONNECT;
+        if (g_state.apply(msg)) changed = true;
     }
-    return NULL;
+    if (changed) render_from_snapshot();
 }
 
 void ui_ipc_bus_init(void)
 {
-    if (g_bus_started)
+    if (ipc_timer || xz_ipc_init(XZ_EP_UI) != 0) return;
+    ipc_timer = lv_timer_create(ui_poll_timer_cb, 20, nullptr);
+    if (!ipc_timer) {
+        xz_ipc_destroy();
         return;
-    if (xz_ipc_init(XZ_EP_UI) != 0)
-        return;
-
-    pthread_t th;
-    if (pthread_create(&th, NULL, ui_ipc_rx_thread, NULL) == 0) {
-        pthread_detach(th);
-        g_bus_started = 1;
     }
     xz_ipc_request_sync();
 }
 
 bool ui_is_media_or_ai_active(void)
 {
-    bool active = false;
-    pthread_mutex_lock(&g_ui_lock);
-    if (g_state.streaming || g_state.play_state == 1 ||
-        strstr(g_state.ai_status, "聆听") != NULL ||
-        strstr(g_state.ai_status, "回答") != NULL ||
-        strstr(g_state.ai_status, "追问") != NULL)
-    {
-        active = true;
-    }
-    pthread_mutex_unlock(&g_ui_lock);
-    return active || (g_page_active != 0);
+    return g_page_active || g_state.active();
 }
 
 /* ======== 触控交互回调 ======== */
 static void reset_widget_ptrs(void)
 {
-    lbl_bt_badge     = NULL;
+    lbl_bt_badge     = nullptr;
 
-    lbl_kws_mode     = NULL;
-    btn_kws_mode     = NULL;
-    lbl_track_meta   = NULL;
-    lbl_track_title   = NULL;
-    lbl_time_cur     = NULL;
-    lbl_time_tot     = NULL;
-    bar_song_prog    = NULL;
-    lbl_vol_val      = NULL;
-    lbl_btn_play_ico = NULL;
-    player_body = transport = pair_button = NULL;
-    ai_orb = NULL;
-    dot_ai_state     = NULL;
-    lbl_ai_status    = NULL;
-    box_chat_scroll  = NULL;
-    lbl_chat_user    = NULL;
-    lbl_chat_ai      = NULL;
-    lbl_bt_action    = NULL;
+    lbl_kws_mode     = nullptr;
+    btn_kws_mode     = nullptr;
+    lbl_track_meta   = nullptr;
+    lbl_track_title   = nullptr;
+    lbl_time_cur     = nullptr;
+    lbl_time_tot     = nullptr;
+    bar_song_prog    = nullptr;
+    lbl_vol_val      = nullptr;
+    lbl_btn_play_ico = nullptr;
+    player_body = transport = pair_button = nullptr;
+    ai_orb = nullptr;
+    dot_ai_state     = nullptr;
+    lbl_ai_status    = nullptr;
+    box_chat_scroll  = nullptr;
+    lbl_chat_user    = nullptr;
+    lbl_chat_ai      = nullptr;
+    lbl_bt_action    = nullptr;
 }
 
 static void on_back_clicked(lv_event_t *e)
 {
     (void)e;
     g_page_active = 0;
-    if (g_sync_timer) {
-        lv_timer_del(g_sync_timer);
-        g_sync_timer = NULL;
-    }
     reset_widget_ptrs();
     delete_current_page(&com_style);
     init_page_main();
@@ -351,18 +213,11 @@ static void on_back_clicked(lv_event_t *e)
 static void on_kws_toggle_clicked(lv_event_t *e)
 {
     (void)e;
-    int next_val;
-    pthread_mutex_lock(&g_ui_lock);
-    g_state.kws_disable_on_bt = !g_state.kws_disable_on_bt;
-    next_val = g_state.kws_disable_on_bt;
-    pthread_mutex_unlock(&g_ui_lock);
-
-    xz_ipc_msg_t m;
-    memset(&m, 0, sizeof(m));
+    xz_ipc_msg_t m{};
     m.type = IPC_UI_KWS_MODE;
-    m.arg1 = next_val;
-    (void)xz_ipc_send(XZ_EP_AI, &m);
-
+    m.arg1 = !g_state.kws_disable_on_bt;
+    if (xz_ipc_send(XZ_EP_AI, &m) != 1) return;
+    g_state.kws_disable_on_bt = m.arg1;
     render_from_snapshot();
 }
 
@@ -375,10 +230,7 @@ static void on_prev_clicked(lv_event_t *e)
 static void on_play_pause_clicked(lv_event_t *e)
 {
     (void)e;
-    pthread_mutex_lock(&g_ui_lock);
-    int playing = (g_state.play_state == 1 || g_state.streaming != 0);
-    pthread_mutex_unlock(&g_ui_lock);
-    xz_ipc_send_bt_cmd(playing ? BT_CMD_PAUSE : BT_CMD_PLAY);
+    xz_ipc_send_bt_cmd(g_state.playing() ? BT_CMD_PAUSE : BT_CMD_PLAY);
 }
 
 static void on_next_clicked(lv_event_t *e)
@@ -390,10 +242,7 @@ static void on_next_clicked(lv_event_t *e)
 static void on_bt_conn_btn_clicked(lv_event_t *e)
 {
     (void)e;
-    pthread_mutex_lock(&g_ui_lock);
-    int conn = g_state.connected;
-    pthread_mutex_unlock(&g_ui_lock);
-    xz_ipc_send_bt_cmd(conn ? BT_CMD_DISCONNECT : BT_CMD_SET_DISC_ON);
+    xz_ipc_send_bt_cmd(g_state.connected ? BT_CMD_DISCONNECT : BT_CMD_SET_DISC_ON);
 }
 
 /* ======== 页面构建 (适配 T113 1424x280 超宽屏) ======== */
@@ -440,7 +289,7 @@ static lv_obj_t *control(lv_obj_t *p, int x, int y, int w, int h, unsigned bg,
 {
     lv_obj_t *b = shape(p, x, y, w, h, h/2, bg);
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
-    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
     lv_obj_set_style_bg_color(b, lv_color_hex(0x546675), LV_STATE_PRESSED);
     lv_obj_t *l = lv_label_create(b);
     if (symbol) {
@@ -457,7 +306,7 @@ static lv_obj_t *control(lv_obj_t *p, int x, int y, int w, int h, unsigned bg,
 
 static void toggle_assistant(lv_event_t *e)
 {
-    lv_obj_t *panel = lv_event_get_user_data(e);
+    auto *panel = static_cast<lv_obj_t *>(lv_event_get_user_data(e));
     if (lv_obj_has_flag(panel, LV_OBJ_FLAG_HIDDEN)) {
         if (lv_event_get_target(e) == lv_obj_get_parent(panel)) return;
         lv_obj_add_flag(player_body, LV_OBJ_FLAG_HIDDEN);
@@ -490,7 +339,7 @@ static void build_player(lv_obj_t *root)
     shape(root, 349, 32, 9, 9, LV_RADIUS_CIRCLE, 0x94EBEC);
     lbl_bt_badge = label(root, 373, 22, 476, 18, 0xA6DCDD, "");
     lbl_vol_val = label(root, 1025, 22, 115, 18, 0xBCC4DB, "");
-    lbl_bt_action = control(root, 1150, 12, 124, 48, 0x293049, NULL, on_bt_conn_btn_clicked);
+    lbl_bt_action = control(root, 1150, 12, 124, 48, 0x293049, nullptr, on_bt_conn_btn_clicked);
     control(root, 1312, 11, 72, 50, 0x293049, LV_SYMBOL_HOME, on_back_clicked);
 
     player_body = shape(root, 325, 62, 1050, 218, 0, 0);
@@ -499,7 +348,7 @@ static void build_player(lv_obj_t *root)
     lbl_track_meta = label(player_body, 30, 53, 990, 20, 0xBCC4DB, "");
     lv_obj_set_style_text_align(lbl_track_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_align(lbl_track_meta, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_t *pair = control(player_body, 425, 118, 200, 62, 0x94EBEC, NULL, on_bt_conn_btn_clicked);
+    lv_obj_t *pair = control(player_body, 425, 118, 200, 62, 0x94EBEC, nullptr, on_bt_conn_btn_clicked);
     lv_label_set_text(pair, "蓝牙配对");
     pair_button = lv_obj_get_parent(pair);
 
@@ -531,9 +380,9 @@ static void build_assistant(lv_obj_t *root)
     label(p, 26, 16, 78, 28, 0xEEFAFF, "小智");
     dot_ai_state = shape(p, 106, 34, 10, 10, LV_RADIUS_CIRCLE, 0x94EBEC);
     lbl_ai_status = label(p, 129, 24, 290, 18, 0xADEBEE, "");
-    lbl_kws_mode = control(p, 542, 14, 166, 48, 0x29534F, NULL, on_kws_toggle_clicked);
+    lbl_kws_mode = control(p, 542, 14, 166, 48, 0x29534F, nullptr, on_kws_toggle_clicked);
     btn_kws_mode = lv_obj_get_parent(lbl_kws_mode);
-    lv_obj_t *close = control(p, 736, 12, 56, 52, 0x364459, LV_SYMBOL_CLOSE, NULL);
+    lv_obj_t *close = control(p, 736, 12, 56, 52, 0x364459, LV_SYMBOL_CLOSE, nullptr);
     lv_obj_add_event_cb(lv_obj_get_parent(close), toggle_assistant, LV_EVENT_CLICKED, p);
     shape(p, 26, 74, 762, 1, 0, 0x475870);
     box_chat_scroll = shape(p, 26, 84, 762, 104, 0, 0);
@@ -564,15 +413,15 @@ static void build_assistant(lv_obj_t *root)
         shape(face, 21 + i*27, 16, 9, 22, 5, 0xABFFFA);
     shape(orb, 44, 87, 20, 4, 2, 0xE1DFFF);
     if (getenv("XZ_CHECK_ORB")) {
-        lv_event_send(orb, LV_EVENT_CLICKED, NULL);
+        lv_event_send(orb, LV_EVENT_CLICKED, nullptr);
         bool opened = !lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN);
-        lv_event_send(lv_obj_get_parent(close), LV_EVENT_CLICKED, NULL);
+        lv_event_send(lv_obj_get_parent(close), LV_EVENT_CLICKED, nullptr);
         bool closed = lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN);
-        lv_event_send(orb, LV_EVENT_CLICKED, NULL);
-        lv_event_send(root, LV_EVENT_CLICKED, NULL);
+        lv_event_send(orb, LV_EVENT_CLICKED, nullptr);
+        lv_event_send(root, LV_EVENT_CLICKED, nullptr);
         printf("[UI] orb test %s\n", opened && closed &&
                lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN) ? "PASS" : "FAIL");
-        lv_event_send(orb, LV_EVENT_CLICKED, NULL);
+        lv_event_send(orb, LV_EVENT_CLICKED, nullptr);
     }
 }
 
@@ -581,10 +430,6 @@ void init_page_smart_speaker(void)
     ui_ipc_bus_init();
     com_style_init();
 
-    if (g_sync_timer) {
-        lv_timer_del(g_sync_timer);
-        g_sync_timer = NULL;
-    }
     reset_widget_ptrs();
 
     lv_obj_t *root = lv_obj_create(lv_scr_act());
@@ -597,7 +442,5 @@ void init_page_smart_speaker(void)
     build_assistant(root);
 
     g_page_active = 1;
-    g_ui_dirty = 0;
     render_from_snapshot();
-    g_sync_timer = lv_timer_create(ui_poll_timer_cb, 50, NULL);
 }

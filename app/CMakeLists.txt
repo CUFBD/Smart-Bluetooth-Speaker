@@ -15,6 +15,7 @@ aux_source_directory(ui/utils/file SOURCES)
 
 # 可执行文件
 add_executable(demo ${SOURCES})
+target_compile_features(demo PRIVATE cxx_std_17)
 
 # 头文件路径
 target_include_directories(demo PRIVATE
