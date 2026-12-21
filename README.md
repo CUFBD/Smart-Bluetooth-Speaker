@@ -21,6 +21,6 @@ bash tools/build_t113_apm_neon.sh
 bash build.sh -t113
 ```
 
-板端 Wi-Fi 通过设置页配置。预设热点、天气服务密钥和设备私有配置已移除。天气功能需要自行提供编译宏 WEATHER_KEY。不要提交凭据。运行 `bash push_to_board.sh` 前先检查 adb 设备及脚本中的系统文件写入。应用和模型位于 /tmp，重启后需重新部署。
+板端 Wi-Fi 通过设置页配置。天气功能需要自行提供编译宏 WEATHER_KEY。不要提交凭据。运行 `bash push_to_board.sh` 前先检查 adb 设备及脚本中的系统文件写入。应用和模型位于 /tmp，重启后需重新部署。
 
 主机测试见 [AGENTS.md](AGENTS.md)。音频基准测试所用的个人录音不随仓库分发。合成语音打断回归只验证对话链路，远场唤醒和真实双讲仍需实测。
