@@ -6,6 +6,10 @@
 #include "cJSON.h"
 #include "xiaozhi_client.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /**
  * @brief 消息处理器类型
  */
@@ -57,4 +61,7 @@ void xiaozhi_on_ws_state(ws_state_t state);
  */
 void xiaozhi_message_set_hello_done_cb(void (*cb)(void));
 
+#ifdef __cplusplus
+}
+#endif
 #endif

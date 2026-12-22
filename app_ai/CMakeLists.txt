@@ -11,9 +11,9 @@ set(XIAOZHI_SOURCES
     xiaozhi/xiaozhi_client.c
     xiaozhi/xiaozhi_ws.cpp
     xiaozhi/xiaozhi_iot.c
-    xiaozhi/xiaozhi_mcp_local.c
+    xiaozhi/xiaozhi_mcp_local.cpp
     xiaozhi/xiaozhi_opus.c
-    xiaozhi/xiaozhi_message.c
+    xiaozhi/xiaozhi_message.cpp
     xiaozhi/xiaozhi_config.c
     xiaozhi/xiaozhi_audio.cpp
     xiaozhi/aec_wrapper.cpp
