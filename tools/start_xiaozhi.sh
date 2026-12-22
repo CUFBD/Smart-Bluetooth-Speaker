@@ -1,6 +1,6 @@
 #!/bin/sh
 # 全志 T113 三进程智能语音歌词蓝牙音箱一键初始化与守护启动脚本
-# 用法: /tmp/xiaozhi-test/start_xiaozhi.sh [start|stop|restart|status|logs]
+# 用法: /tmp/xiaozhi-test/start_xiaozhi.sh [start|stop|restart|status|logs|start-ai|stop-ai|recover-ai]
 
 APP_DIR="${APP_DIR:-/tmp/xiaozhi-test}"
 export LD_LIBRARY_PATH="/tmp/lib:/usr/lib:${LD_LIBRARY_PATH}"
@@ -72,7 +72,45 @@ init_hw() {
     fi
 }
 
+owned_pid() {
+    for pid in $(pidof "$1"); do
+        if [ "$(readlink "/proc/$pid/exe")" = "$APP_DIR/$1" ]; then
+            echo "$pid"
+            return 0
+        fi
+    done
+    return 1
+}
+
+stop_ai() {
+    for name in ai_guard app_ai; do
+        pid=$(owned_pid "$name") || continue
+        kill -TERM "$pid" 2>/dev/null || true
+        for i in 1 2 3 4 5; do
+            [ "$(readlink "/proc/$pid/exe")" = "$APP_DIR/$name" ] || break
+            sleep 1
+        done
+        if [ "$(readlink "/proc/$pid/exe")" = "$APP_DIR/$name" ]; then
+            echo "Failed to stop $name" >&2
+            return 1
+        fi
+    done
+}
+
+start_ai() {
+    owned_pid ai_guard >/dev/null && return 0
+    if pidof app_ai >/dev/null || pidof duplex_sim >/dev/null; then
+        echo "AI already running" >&2
+        return 1
+    fi
+    [ -x "$APP_DIR/ai_guard" ] && [ -x "$APP_DIR/app_ai" ] || return 1
+    (cd "$APP_DIR" || exit 1
+     trap '' HUP
+     ./ai_guard /tmp/app_ai.log </dev/null >/tmp/ai_guard.log 2>&1 &)
+}
+
 stop_all() {
+    stop_ai || return 1
     echo "[start_xiaozhi] 正在停止应用进程 (保留底层 hci0 / rtk_hciattach 不断连)..."
     killall demo app_ai app_bt 2>/dev/null
     sleep 1
@@ -88,7 +126,7 @@ stop_all() {
 }
 
 start_all() {
-    stop_all
+    stop_all || return 1
     init_hw
 
     # hci0 存在时 bluetoothd 仍可能已经退出。让底层服务在 ADB 会话关闭后继续运行。
@@ -126,11 +164,7 @@ start_all() {
     else
         echo "[start_xiaozhi] 缺少 ${APP_DIR}/app_bt"
     fi
-    if [ -x "${APP_DIR}/app_ai" ]; then
-        ( trap '' HUP; LD_LIBRARY_PATH="/tmp/lib:/usr/lib" "${APP_DIR}/app_ai" </dev/null >/tmp/app_ai.log 2>&1 & )
-    else
-        echo "[start_xiaozhi] 缺少 ${APP_DIR}/app_ai"
-    fi
+    start_ai || echo "[start_xiaozhi] AI 启动失败" >&2
     if [ -x "${APP_DIR}/demo" ]; then
         ( trap '' HUP; LD_LIBRARY_PATH="/tmp/lib:/usr/lib" "${APP_DIR}/demo" </dev/null >/tmp/demo.log 2>&1 & )
     else
@@ -142,7 +176,8 @@ start_all() {
 
 status_all() {
     echo "=== 运行进程状态 ==="
-    ps | grep -E "app_bt|app_ai|demo|bluetoothd|bluealsa|hciattach|wpa_supplicant" | grep -v grep
+    tail -n 4 /tmp/ai_guard.log 2>/dev/null
+    ps | grep -E "ai_guard|app_bt|app_ai|demo|bluetoothd|bluealsa|hciattach|wpa_supplicant" | grep -v grep
     echo "=== WiFi wlan0 状态 ==="
     ifconfig wlan0 2>/dev/null | grep -E "UP|inet " || true
     echo "=== 蓝牙控制器状态 ==="
@@ -152,7 +187,7 @@ status_all() {
 }
 
 logs_all() {
-    for f in /tmp/app_bt.log /tmp/btmg.log /tmp/demo.log /tmp/app_ai.log; do
+    for f in /tmp/ai_guard.log /tmp/app_bt.log /tmp/btmg.log /tmp/demo.log /tmp/app_ai.log; do
         if [ -f "$f" ]; then
             echo "=== $f (last 30 lines) ==="
             tail -n 30 "$f"
@@ -161,10 +196,13 @@ logs_all() {
 }
 
 case "${1:-start}" in
+    start-ai) start_ai ;;
+    stop-ai) stop_ai ;;
+    recover-ai) stop_ai && start_ai ;;
     start)   start_all ;;
     stop)    stop_all ;;
     restart) start_all ;;
     status)  status_all ;;
     logs)    logs_all ;;
-    *)       echo "Usage: $0 {start|stop|restart|status|logs}" ; exit 1 ;;
+    *)       echo "Usage: $0 {start|stop|restart|status|logs|start-ai|stop-ai|recover-ai}" ; exit 1 ;;
 esac

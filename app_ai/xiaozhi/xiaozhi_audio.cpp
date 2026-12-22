@@ -192,6 +192,7 @@ static void acquire_audio_focus_and_flush_mic(void)
     memset(&req, 0, sizeof(req));
     req.type = IPC_AI_FOCUS_ACQUIRE;
     req.seq  = seq;
+    req.arg2 = getpid();
     (void)xz_ipc_send(XZ_EP_BT, &req);
 
     /* 仅等待背景音量调整，不等待 A2DP 停流。 */

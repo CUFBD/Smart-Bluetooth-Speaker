@@ -3,16 +3,17 @@ cd /tmp/xiaozhi-test || exit 1
 export LD_LIBRARY_PATH=/tmp/lib:/usr/lib
 p=$(pidof app_ai)
 [ "$(readlink /proc/$p/exe)" = /tmp/xiaozhi-test/app_ai ] || exit 2
-kill -TERM "$p"
-sleep 2
-pidof app_ai >/dev/null && exit 3
+guarded=0
+if pidof ai_guard >/dev/null; then guarded=1; fi
 restore() {
     if [ -n "$sim" ] && [ "$(readlink /proc/$sim/exe)" = /tmp/xz-duplex/duplex_sim ]; then
         kill -TERM "$sim"
         sleep 2
         if [ "$(readlink /proc/$sim/exe)" = /tmp/xz-duplex/duplex_sim ]; then kill -KILL "$sim"; fi
     fi
-    if ! pidof app_ai >/dev/null; then
+    if [ "$guarded" = 1 ]; then
+        ./start_xiaozhi.sh start-ai || echo "FAIL: restore guard" >&2
+    elif ! pidof app_ai >/dev/null; then
         (trap "" HUP; /tmp/xiaozhi-test/app_ai </dev/null >>/tmp/app_ai.log 2>&1 & )
     fi
     sleep 3
@@ -20,6 +21,13 @@ restore() {
 }
 trap restore EXIT
 trap 'exit 4' HUP INT TERM
+if [ "$guarded" = 1 ]; then
+    ./start_xiaozhi.sh stop-ai || exit 3
+else
+    kill -TERM "$p"
+    sleep 2
+fi
+pidof app_ai >/dev/null && exit 3
 log=/tmp/xz-duplex/test.log
 /tmp/xz-duplex/duplex_sim </dev/null >"$log" 2>&1 &
 sim=$!

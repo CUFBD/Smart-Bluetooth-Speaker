@@ -4,6 +4,7 @@
  * 协同与焦点仲裁
  */
 
+#include <cerrno>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -54,6 +55,7 @@ struct FocusSession {
     uint32_t seq;
     uint64_t last_seen;
     bool was_playing;
+    pid_t owner;
     std::optional<xz_bt_cmd_t> pending;
 
     // Pause and disconnect take effect immediately and veto a later force-play.
@@ -307,16 +309,16 @@ static void handle_bt_cmd(xz_bt_cmd_t cmd)
     }
 }
 
-static void handle_focus_acquire(uint32_t seq)
+static void handle_focus_acquire(uint32_t seq, pid_t owner = 0)
 {
     xz_ipc_msg_t ack{};
     ack.type = IPC_BT_FOCUS_ACK;
     ack.seq = seq;
     {
         std::lock_guard lock(g_lock);
-        if (!focus || focus->seq != seq) {
+        if (!focus || focus->seq != seq || focus->owner != owner) {
             bool playing = g_bt.streaming || g_bt.play_state == BT_PLAYSTATE_PLAYING;
-            focus = FocusSession{seq, now_ms(), playing, std::nullopt};
+            focus = FocusSession{seq, now_ms(), playing, owner, std::nullopt};
         } else {
             focus->last_seen = now_ms();
         }
@@ -355,7 +357,10 @@ static void handle_focus_timer(uint64_t now)
     uint32_t seq;
     {
         std::lock_guard lock(g_lock);
-        if (!focus || now - focus->last_seen < FOCUS_WATCHDOG_MS)
+        if (!focus) return;
+        // Signal 0 checks existence only. Legacy peers still use the watchdog.
+        const bool gone = focus->owner > 0 && kill(focus->owner, 0) < 0 && errno == ESRCH;
+        if (!gone && now - focus->last_seen < FOCUS_WATCHDOG_MS)
             return;
         seq = focus->seq;
     }
@@ -395,7 +400,7 @@ static void dispatch(const xz_ipc_msg_t &msg)
         break;
     case IPC_AI_FOCUS_ACQUIRE:
         if (msg.sender == XZ_EP_AI)
-            handle_focus_acquire(msg.seq);
+            handle_focus_acquire(msg.seq, msg.arg2);
         break;
     case IPC_AI_FOCUS_KEEPALIVE:
         {

@@ -113,3 +113,5 @@ target_link_libraries(app_ai PRIVATE
 
 # 崩溃时 backtrace_symbols_fd 能拿到函数名（strip 后仍保留动态符号）
 target_link_options(app_ai PRIVATE -rdynamic)
+
+add_executable(ai_guard ai_guard.cpp)

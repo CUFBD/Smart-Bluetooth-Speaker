@@ -26,7 +26,7 @@ typedef enum {
     IPC_BT_TRACK,           /* app_bt -> UI & AI: 标题(歌词或歌名)/歌手/专辑/总时长 */
     IPC_BT_POS,             /* app_bt -> UI: 当前进度毫秒与总时长毫秒 */
     IPC_BT_CMD,             /* UI/AI  -> app_bt: 播放/暂停/上下曲/音量/断开/可发现 */
-    IPC_AI_FOCUS_ACQUIRE,   /* app_ai -> app_bt: 请求抢占音频焦点 (seq) */
+    IPC_AI_FOCUS_ACQUIRE,   /* app_ai -> app_bt: 申请音频焦点 (seq, arg2=PID, 旧版为0) */
     IPC_BT_FOCUS_ACK,       /* app_bt -> app_ai: 确认已降低音乐音量 (seq, arg1=was_playing) */
     IPC_AI_FOCUS_RELEASE,   /* app_ai -> app_bt: 归还焦点 (seq, arg1=xz_focus_policy_t) */
     IPC_UI_MANUAL_WAKE,     /* UI     -> app_ai: 屏幕一键唤醒或打断当前播报 */

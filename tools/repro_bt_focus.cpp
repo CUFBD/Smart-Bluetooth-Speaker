@@ -93,6 +93,13 @@ static int session_events()
     g_bt.connected = 1;
     handle_focus_release(10, FOCUS_FORCE_PLAY);
     if (ducked || actions[APP_BT_CTRL_PLAY] || actions[APP_BT_CTRL_NEXT]) return 1;
+    handle_focus_acquire(11, getpid());
+    handle_focus_timer(now_ms());
+    if (!ducked) return 1;
+    handle_focus_acquire(12, 2147483647);
+    handle_bt_cmd(BT_CMD_NEXT);
+    handle_focus_timer(now_ms());
+    if (ducked || actions[APP_BT_CTRL_NEXT]) return 1;
     puts("PASS session events, command ordering, watchdog and disconnect");
     return 0;
 }

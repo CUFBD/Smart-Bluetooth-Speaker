@@ -9,7 +9,7 @@ STRIP="/home/book/Desktop/toolchain-sunxi-glibc-gcc-830/toolchain/bin/arm-openwr
 echo "[1/4] 增量交叉编译 T113 三进程..."
 ./build.sh -t113
 # app_ai 已由 build.sh 处理。重复推送时保留上次链接产生的符号文件。
-for elf in build/app/demo build/app_bt/app_bt; do
+for elf in build/app_ai/ai_guard build/app/demo build/app_bt/app_bt; do
     bash tools/strip_t113.sh "$STRIP" "$elf" --strip-unneeded
 done
 
@@ -37,6 +37,8 @@ adb push app_ai/model/silero.ncnn.bin /tmp/xiaozhi-test/silero.ncnn.bin
 echo "[3/4] 推送主程序与守护脚本..."
 adb push platform/t113/lib/rtk_hciattach /usr/bin/rtk_hciattach
 adb push app/res/image/icon_menu_bt_audio.png /usr/res/image/icon_menu_bt_audio.png
+adb shell 'if pidof ai_guard >/dev/null; then /tmp/xiaozhi-test/start_xiaozhi.sh stop-ai; fi'
+adb push build/app_ai/ai_guard /tmp/xiaozhi-test/ai_guard
 adb push build/app/demo /tmp/xiaozhi-test/demo
 adb push build/app_ai/app_ai /tmp/xiaozhi-test/app_ai
 adb push build/app_bt/app_bt /tmp/xiaozhi-test/app_bt
@@ -44,5 +46,5 @@ adb push tools/start_xiaozhi.sh /tmp/xiaozhi-test/start_xiaozhi.sh
 adb push tools/diagnose_power.sh /tmp/xiaozhi-test/diagnose_power.sh
 
 echo "[4/4] 赋权并启动三进程..."
-adb shell "chmod 755 /usr/bin/rtk_hciattach /tmp/xiaozhi-test/demo /tmp/xiaozhi-test/app_ai /tmp/xiaozhi-test/app_bt /tmp/xiaozhi-test/start_xiaozhi.sh /tmp/xiaozhi-test/diagnose_power.sh"
+adb shell "chmod 755 /tmp/xiaozhi-test/ai_guard /usr/bin/rtk_hciattach /tmp/xiaozhi-test/demo /tmp/xiaozhi-test/app_ai /tmp/xiaozhi-test/app_bt /tmp/xiaozhi-test/start_xiaozhi.sh /tmp/xiaozhi-test/diagnose_power.sh"
 adb shell "/tmp/xiaozhi-test/start_xiaozhi.sh start"
