@@ -759,7 +759,7 @@ static void *audio_process_thread(void *arg)
         const auto current = dialogue.snapshot();
         const unsigned turn = current.turn;
         if (duplex && current.interruptible() &&
-            g_vad_engine && g_aec_engine && client->ws.state == WS_STATE_READY) {
+            g_vad_engine && g_aec_engine && xiaozhi_ws_state(&client->ws) == WS_STATE_READY) {
             if (turn != observed_turn) {
                 observed_turn = turn;
                 vad_clear(g_vad_engine);
@@ -876,7 +876,7 @@ static void *audio_process_thread(void *arg)
                            kws_engine_wake_word(g_kws_engine), g_bt_streaming.load());
 
                     /* 若恰逢云端空闲重连窗口 (~400ms)，最多等待 1.5s 待握手就绪 */
-                    for (int w = 0; w < 75 && g_audio_running && client->ws.state != WS_STATE_READY; w++)
+                    for (int w = 0; w < 75 && g_audio_running && xiaozhi_ws_state(&client->ws) != WS_STATE_READY; w++)
                         usleep(20 * 1000);
 
                     if (!g_audio_running || !dialogue.wake(get_current_time_ms())) continue;

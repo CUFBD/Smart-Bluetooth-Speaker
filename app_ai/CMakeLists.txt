@@ -9,7 +9,7 @@ set(XIAOZHI_SOURCES
     main.c
     hal_stub.c
     xiaozhi/xiaozhi_client.c
-    xiaozhi/xiaozhi_ws.c
+    xiaozhi/xiaozhi_ws.cpp
     xiaozhi/xiaozhi_iot.c
     xiaozhi/xiaozhi_mcp_local.c
     xiaozhi/xiaozhi_opus.c

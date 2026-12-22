@@ -95,7 +95,14 @@ void xiaozhi_on_ws_binary(const uint8_t *data, size_t len) {
     g_client_instance->callbacks.on_audio(data, len);
 }
 
-void xiaozhi_on_ws_state(ws_state_t state) { printf("[WS] 状态: %d\n", state); }
+void xiaozhi_on_ws_state(ws_state_t state) {
+  extern xiaozhi_client_t *g_client_instance;
+  if (!g_client_instance) return;
+  if (state == WS_STATE_CONNECTED)
+    xiaozhi_on_ws_ready(g_client_instance);
+  else if (state == WS_STATE_ERROR)
+    xiaozhi_audio_abort_and_release_focus(g_client_instance, "网络重连中...");
+}
 
 static void (*g_on_hello_done_cb)(void) = NULL;
 
@@ -104,14 +111,15 @@ void xiaozhi_message_set_hello_done_cb(void (*cb)(void)) {
 }
 
 static void handle_hello_message(xiaozhi_client_t *client, cJSON *json) {
+  if (xiaozhi_ws_state(&client->ws) != WS_STATE_HELLO_SENT) return;
   cJSON *session_id = cJSON_GetObjectItem(json, "session_id");
   if (session_id && session_id->valuestring) {
     strncpy(client->session_id, session_id->valuestring,
             sizeof(client->session_id) - 1);
-    printf("[Hello] session_id: %s\n", client->session_id);
+    client->session_id[sizeof(client->session_id) - 1] = 0;
   }
 
-  client->ws.state = WS_STATE_READY;
+  xiaozhi_ws_ready(&client->ws);
   if (g_on_hello_done_cb)
     g_on_hello_done_cb();
 }

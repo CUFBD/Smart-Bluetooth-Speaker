@@ -281,7 +281,7 @@ int main(void)
         goto cleanup;
 
     ipc_send_status_to_ui("正在连接云端...");
-    if (xiaozhi_connect(&g_client) != 0) {
+    if (xiaozhi_connect(&g_client) != 0 && xiaozhi_ws_state(&g_client.ws) != WS_STATE_ERROR) {
         ipc_send_status_to_ui("服务器连接失败");
         exit_code = -1;
         goto cleanup;
@@ -294,24 +294,11 @@ int main(void)
 
     ipc_send_status_to_ui("等待唤醒 (说 hello computer 或点麦克风)");
 
-    int ws_fail_streak = 0;
     while (g_running) {
         xiaozhi_ws_service(&g_client.ws);
         xiaozhi_audio_check_turn_timeout(&g_client);
-
-        if (g_client.ws.state == WS_STATE_READY) {
-            ws_fail_streak = 0;
-        } else if (g_client.ws.state == WS_STATE_ERROR || g_client.ws.state == WS_STATE_DISCONNECTED) {
-            ws_fail_streak++;
-            int backoff_ms = (ws_fail_streak == 1) ? 300 : (ws_fail_streak < 4 ? 1000 : 3000);
-            printf("[AI] WebSocket 断开，释放焦点并 %dms 后重连...\n", backoff_ms);
-            xiaozhi_audio_abort_and_release_focus(&g_client, "网络重连中...");
-            usleep((useconds_t)backoff_ms * 1000);
-            if (g_running)
-                xiaozhi_connect(&g_client);
-        }
-        /* 注意：xiaozhi_ws_service 内部 lws_service(ctx, 10) 空闲时已在内核 poll 阻塞最多 10ms，
-         * 有收发事件时 <0.1ms 立即返回；切勿再加 usleep(10000)，否则每收发一帧 Opus 都被人为卡 10ms！ */
+        if (g_running && xiaozhi_ws_state(&g_client.ws) == WS_STATE_DISCONNECTED)
+            xiaozhi_connect(&g_client);
     }
 
 cleanup:

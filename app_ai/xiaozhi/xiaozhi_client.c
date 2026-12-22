@@ -202,7 +202,7 @@ int xiaozhi_send_hello(xiaozhi_client_t *client) {
   printf("[Client] 发送 hello\n");
   int ret = xiaozhi_ws_send_text(&client->ws, hello);
   if (ret > 0) {
-    client->ws.state = WS_STATE_HELLO_SENT;
+    xiaozhi_ws_hello_sent(&client->ws);
   }
   return ret;
 }
