@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -14,6 +15,10 @@ struct Frame {
     std::unique_ptr<uint8_t[]> bytes;
     size_t length = 0;
     Kind kind = Kind::Text;
+    std::chrono::steady_clock::time_point queued{};
+    bool stale(std::chrono::steady_clock::time_point now) const {
+        return kind == Kind::Audio && now - queued >= std::chrono::seconds(1);
+    }
 };
 
 // Caller serializes producers and the single libwebsockets consumer.
@@ -41,7 +46,7 @@ public:
             for (size_t i = victim; i + 1 < count; ++i) at(i) = std::move(at(i + 1));
             --count;
         }
-        at(count++) = {std::move(bytes), len, kind};
+        at(count++) = {std::move(bytes), len, kind, std::chrono::steady_clock::now()};
         return true;
     }
     Frame pop() {
@@ -50,6 +55,15 @@ public:
         head = (head + 1) % Slots;
         --count;
         return frame;
+    }
+    void discardAudio() {
+        size_t kept = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (at(i).kind == Kind::Audio) continue;
+            if (kept != i) at(kept) = std::move(at(i));
+            ++kept;
+        }
+        while (count > kept) at(--count) = {};
     }
     void clear() { while (count) pop(); }
 };

@@ -11,6 +11,7 @@ extern "C" {
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 static xiaozhi_client_t client{};
 xiaozhi_client_t *g_client_instance = &client;
@@ -58,6 +59,22 @@ static void call(const std::string &name, const std::string &args, bool error) {
 }
 int main() {
     xiaozhi_message_init();
+    std::thread reader([] {
+        for (int i = 0; i < 10000; ++i) {
+            char sid[sizeof(client.session_id)];
+            xiaozhi_copy_session(&client, sid, sizeof(sid));
+            assert(!*sid || !strcmp(sid, "session-123456789") || !strcmp(sid, "live"));
+            (void)xiaozhi_get_state(&client);
+        }
+    });
+    for (int i = 0; i < 1000; ++i) {
+        state = WS_STATE_HELLO_SENT;
+        xiaozhi_on_ws_state(WS_STATE_CONNECTED);
+        dispatch(R"({"type":"hello","session_id":"session-123456789"})");
+        xiaozhi_set_state(&client, XIAOZHI_STATE_WS_CONNECTED);
+    }
+    reader.join();
+    state = WS_STATE_HELLO_SENT;
     dispatch(R"({"type":"hello","session_id":"live"})");
     assert(state == WS_STATE_READY && !strcmp(client.session_id, "live"));
     dispatch(R"({"type":"stt","text":"hi","session_id":"old"})");

@@ -19,6 +19,7 @@ typedef void (*message_handler_t)(xiaozhi_client_t *client, cJSON *json);
  * @brief 初始化消息处理器
  */
 void xiaozhi_message_init(void);
+void xiaozhi_copy_session(const xiaozhi_client_t *client, char *dst, size_t size);
 
 /**
  * @brief 注册消息处理器

@@ -25,6 +25,16 @@ int main() {
     assert(queue.pop().kind == Kind::Ping && queue.empty());
     assert(!queue.push(Kind::Audio, "x", 65537));
 
+    // Compact a wrapped queue without losing hello, MCP or ping.
+    assert(send(Kind::Text, 'H') && send(Kind::Audio, 'a') &&
+           send(Kind::Ping, 'P') && send(Kind::Text, 'M'));
+    queue.discardAudio();
+    expect('H'); expect('P'); expect('M');
+    assert(queue.empty() && send(Kind::Audio, 'b'));
+    const auto audio = queue.pop();
+    assert(!audio.stale(audio.queued + std::chrono::milliseconds(999)));
+    assert(audio.stale(audio.queued + std::chrono::seconds(1)));
+
     Incoming rx;
     unsigned calls = 0;
     std::string result;

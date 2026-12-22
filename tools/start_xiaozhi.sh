@@ -104,6 +104,11 @@ start_ai() {
         return 1
     fi
     [ -x "$APP_DIR/ai_guard" ] && [ -x "$APP_DIR/app_ai" ] || return 1
+    # A cold T113 without RTC starts in 1970. Keep TLS verification enabled
+    # while the existing activation loop retries after network time sync.
+    if [ "$(date +%Y)" -lt 2024 ] && command -v ntpd >/dev/null && ! pidof ntpd >/dev/null; then
+        (trap '' HUP; ntpd -nq -p "${XZ_NTP_SERVER:-ntp.aliyun.com}" </dev/null >/tmp/xz-ntp.log 2>&1 &)
+    fi
     (cd "$APP_DIR" || exit 1
      trap '' HUP
      ./ai_guard /tmp/app_ai.log </dev/null >/tmp/ai_guard.log 2>&1 &)

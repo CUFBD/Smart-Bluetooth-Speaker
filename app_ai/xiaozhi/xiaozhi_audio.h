@@ -6,6 +6,7 @@
 #include "xiaozhi_client.h"
 
 int  xiaozhi_audio_init(void);
+int  xiaozhi_audio_running(void);
 int  xiaozhi_audio_start_threads(xiaozhi_client_t *client);
 void xiaozhi_audio_on_received(const uint8_t *data, size_t len);
 void xiaozhi_audio_destroy(void);

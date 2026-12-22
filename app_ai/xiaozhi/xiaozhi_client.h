@@ -62,7 +62,6 @@ typedef struct
     xiaozhi_ws_t ws;
 
     // 状态标志
-    int listening;
     int tts_playing;
 
     // IPC socket
@@ -71,6 +70,14 @@ typedef struct
 
     char test_audio_path[256];
 } xiaozhi_client_t;
+
+// C and C++ share this layout. The UI status is independent of the session ID.
+static inline void xiaozhi_set_state(xiaozhi_client_t *client, xiaozhi_state_t state) {
+    __atomic_store_n(&client->state, state, __ATOMIC_RELAXED);
+}
+static inline xiaozhi_state_t xiaozhi_get_state(const xiaozhi_client_t *client) {
+    return __atomic_load_n(&client->state, __ATOMIC_RELAXED);
+}
 
 /**
  * @brief 初始化小智客户端

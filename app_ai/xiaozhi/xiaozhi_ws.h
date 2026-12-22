@@ -44,7 +44,9 @@ int  xiaozhi_ws_send_binary(xiaozhi_ws_t *ws, const uint8_t *data, size_t len);
 int  xiaozhi_ws_send_ping(xiaozhi_ws_t *ws);
 void xiaozhi_ws_service(xiaozhi_ws_t *ws);
 void xiaozhi_ws_destroy(xiaozhi_ws_t *ws);
-void xiaozhi_ws_flush_queue(xiaozhi_ws_t *ws);
+void xiaozhi_ws_wake(xiaozhi_ws_t *ws);
+int xiaozhi_ws_send_control(xiaozhi_ws_t *ws, const char *text);
+void xiaozhi_ws_discard_audio(xiaozhi_ws_t *ws);
 
 #ifdef __cplusplus
 }

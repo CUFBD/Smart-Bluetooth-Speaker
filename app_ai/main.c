@@ -41,7 +41,7 @@ static void crash_handler(int sig)
     char hdr[192];
     int hdr_len = snprintf(hdr, sizeof(hdr),
                            "=== AI CRASH sig=%d marker=%s ===\n",
-                           sig, (const char *)g_debug_marker);
+                           sig, (const char *)__atomic_load_n(&g_debug_marker, __ATOMIC_RELAXED));
 
     int fd = open("/mnt/UDISK/crash.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
@@ -69,7 +69,7 @@ static void signal_handler(int sig)
 
 static const char *current_state_text(void)
 {
-    switch (g_client.state) {
+    switch (xiaozhi_get_state(&g_client)) {
     case XIAOZHI_STATE_WAITING_ACTIVATION: return "请在小智App输入激活码";
     case XIAOZHI_STATE_LISTENING:          return "正在聆听...";
     case XIAOZHI_STATE_PROCESSING:         return "思考中...";
@@ -158,7 +158,6 @@ static void on_audio_received(const uint8_t *data, size_t len)
 static void app_ai_on_hello_done(void)
 {
     printf("[AI] hello 握手成功 (MCP enabled)，等待唤醒...\n");
-    g_client.listening = 0;
     xiaozhi_send_iot_descriptors(&g_client);
 }
 
@@ -295,6 +294,11 @@ int main(void)
     ipc_send_status_to_ui("等待唤醒 (说 hello computer 或点麦克风)");
 
     while (g_running) {
+        if (!xiaozhi_audio_running()) {
+            fprintf(stderr, "[AI] audio worker failed, restarting via ai_guard\n");
+            exit_code = 1;
+            break;
+        }
         xiaozhi_ws_service(&g_client.ws);
         xiaozhi_audio_check_turn_timeout(&g_client);
         if (g_running && xiaozhi_ws_state(&g_client.ws) == WS_STATE_DISCONNECTED)

@@ -14,7 +14,7 @@ struct WsTransport {
     lws *wsi = nullptr;
     std::atomic<ws_state_t> state{WS_STATE_DISCONNECTED};
     std::mutex mutex;
-    speaker::Outbox<256, LWS_PRE> out;
+    speaker::Outbox<16, LWS_PRE> out;
     speaker::Incoming in;
     char url[256]{}, path[256]{}, token[256]{}, device_id[32]{}, client_id[64]{};
     unsigned failures = 0;
@@ -108,6 +108,10 @@ static int callback(lws *wsi, lws_callback_reasons reason, void *, void *in, siz
         bool more = !net.out.empty();
         lock.unlock();
         if (!frame.bytes) break;
+        if (frame.stale(Clock::now())) {
+            fprintf(stderr, "[WS] stale audio, restarting session\n");
+            return -1;
+        }
         auto mode = frame.kind == Kind::Audio ? LWS_WRITE_BINARY :
                     frame.kind == Kind::Ping ? LWS_WRITE_PING : LWS_WRITE_TEXT;
         const int n = lws_write(wsi, frame.bytes.get() + LWS_PRE, frame.length, mode);
@@ -161,7 +165,7 @@ int xiaozhi_ws_init(xiaozhi_ws_t *ws)
     info.protocols = protocols;
     info.gid = info.uid = -1;
     info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
-    info.ssl_options_set = LWS_SERVER_OPTION_DISABLE_OS_CA_CERTS;
+    info.client_ssl_ca_filepath = "/etc/ssl/certs/ca-certificates.crt";
     net->context = lws_create_context(&info);
     if (!net->context) return -1;
     ws->transport = net.release();
@@ -188,7 +192,7 @@ int xiaozhi_ws_connect(xiaozhi_ws_t *ws, const char *url, const char *token,
     ccinfo.context = net.context;
     ccinfo.address = ccinfo.host = ccinfo.origin = host;
     ccinfo.path = net.path;
-    ccinfo.ssl_connection = LCCSCF_USE_SSL | LCCSCF_SKIP_SERVER_CERT_HOSTNAME_CHECK | LCCSCF_ALLOW_SELFSIGNED;
+    ccinfo.ssl_connection = LCCSCF_USE_SSL;
     ccinfo.protocol = "xiaozhi-protocol";
     ccinfo.pwsi = &net.wsi;
     net.state = WS_STATE_CONNECTING;
@@ -199,13 +203,13 @@ int xiaozhi_ws_connect(xiaozhi_ws_t *ws, const char *url, const char *token,
     return 0;
 }
 
-static int enqueue(xiaozhi_ws_t *ws, Kind kind, const void *data, size_t len)
+static int enqueue(xiaozhi_ws_t *ws, Kind kind, const void *data, size_t len, bool readyOnly = false)
 {
     if (!ws || !ws->transport) return -1;
     auto &net = *ws->transport;
     {
         std::lock_guard lock(net.mutex);
-        if (!net.connected() || (kind == Kind::Audio && net.state != WS_STATE_READY) ||
+        if (!net.connected() || ((readyOnly || kind == Kind::Audio) && net.state != WS_STATE_READY) ||
             !net.out.push(kind, data, len)) return -1;
     }
     lws_cancel_service(net.context);
@@ -245,10 +249,20 @@ void xiaozhi_ws_destroy(xiaozhi_ws_t *ws)
     delete std::exchange(ws->transport, nullptr);
 }
 
-void xiaozhi_ws_flush_queue(xiaozhi_ws_t *ws)
+int xiaozhi_ws_send_control(xiaozhi_ws_t *ws, const char *text)
+{
+    return text ? enqueue(ws, Kind::Text, text, strlen(text), true) : -1;
+}
+
+void xiaozhi_ws_wake(xiaozhi_ws_t *ws)
+{
+    if (ws && ws->transport) lws_cancel_service(ws->transport->context);
+}
+
+void xiaozhi_ws_discard_audio(xiaozhi_ws_t *ws)
 {
     if (!ws || !ws->transport) return;
     auto &net = *ws->transport;
     std::lock_guard lock(net.mutex);
-    net.out.clear();
+    net.out.discardAudio();
 }

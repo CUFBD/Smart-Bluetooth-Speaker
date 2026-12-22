@@ -33,8 +33,6 @@ extern "C" {
 #include "xiaozhi_opus.h"
 }
 
-extern volatile const char *g_debug_marker;
-#define DBG(x) do { g_debug_marker = x; } while(0)
 
 #define AUDIO_PLAY_BUFFER_CAPACITY   (256 * 1024)
 /* 录音缓冲只保留约 1 秒：KWS 推理若短时落后，丢弃最旧帧保持“刚刚听到”的实时性，
@@ -144,7 +142,7 @@ static int audio_frame_has_activity(const int16_t *pcm, size_t samples)
 void xiaozhi_audio_on_focus_ack(uint32_t seq, int was_playing)
 {
     g_bt_was_playing = was_playing;
-    g_focus_ack_seq = seq;
+    if (seq == g_focus_seq) g_focus_ack_seq = seq;
 }
 
 void xiaozhi_audio_set_bt_streaming(int streaming)
@@ -167,6 +165,7 @@ void xiaozhi_audio_set_focus_policy(int policy)
  * 每 10s 发一次保活，让看门狗只在 app_ai 真正卡死/退出时才释放。 */
 void xiaozhi_audio_focus_keepalive(void)
 {
+    std::lock_guard guard(turn_lock);
     static uint64_t last_ms = 0;
     if (!g_focus_held) {
         last_ms = 0;
@@ -184,8 +183,12 @@ void xiaozhi_audio_focus_keepalive(void)
     (void)xz_ipc_send(XZ_EP_BT, &msg);
 }
 
-static void acquire_audio_focus_and_flush_mic(void)
+static bool acquire_audio_focus_and_flush_mic(xiaozhi_client_t *client)
 {
+    std::unique_lock guard(turn_lock);
+    if (!g_audio_running || dialogue.snapshot().phase == Phase::Idle ||
+        xiaozhi_ws_state(&client->ws) != WS_STATE_READY) return false;
+    if (g_focus_held) return g_focus_ack_seq == g_focus_seq.load();
     uint32_t seq = ++g_focus_seq;
     printf("[Audio/Focus] acquire seq=%u bt_streaming=%d\n", seq, g_bt_streaming.load());
     xz_ipc_msg_t req;
@@ -193,19 +196,19 @@ static void acquire_audio_focus_and_flush_mic(void)
     req.type = IPC_AI_FOCUS_ACQUIRE;
     req.seq  = seq;
     req.arg2 = getpid();
-    (void)xz_ipc_send(XZ_EP_BT, &req);
+    if (xz_ipc_send(XZ_EP_BT, &req) != 1) return false;
+    // A disconnect must release even an unacknowledged request.
+    g_focus_held = 1;
+    guard.unlock();
 
     /* 仅等待背景音量调整，不等待 A2DP 停流。 */
     int i = 0;
-    for (; i < 100 && g_focus_ack_seq != seq; i++)
+    for (; i < 100 && g_audio_running && g_focus_held && g_focus_ack_seq != seq; i++)
         usleep(10 * 1000);
-    if (g_focus_ack_seq != seq)
-        fprintf(stderr, "[Audio/Focus] 等待 app_bt 焦点确认超时 (%dms)，继续抢焦点\n", i * 10);
-    else
-        printf("[Audio/Focus] ack seq=%u after %dms bt_streaming=%d\n",
-               seq, i * 10, g_bt_streaming.load());
-
-    g_focus_held = 1;
+    if (!g_audio_running || !g_focus_held || g_focus_seq != seq || g_focus_ack_seq != seq) {
+        fprintf(stderr, "[Audio/Focus] missing ACK seq=%u\n", seq);
+        return false;
+    }
 
     /* 抽干 ALSA 采集硬件缓冲与环形水库中残留的 512ms 蓝牙音乐回声 */
     g_capture_drain_pending = 1;
@@ -213,6 +216,9 @@ static void acquire_audio_focus_and_flush_mic(void)
     g_record_buffer.clear();
     usleep(20 * 1000);
     g_record_buffer.clear();
+    guard.lock();
+    return g_focus_held && g_focus_seq == seq && g_audio_running &&
+           xiaozhi_ws_state(&client->ws) == WS_STATE_READY;
 }
 
 static void release_audio_focus_now(void)
@@ -322,6 +328,25 @@ static snd_pcm_t *open_play_on_demand(unsigned int *out_ch, size_t *out_frame_by
     return pcm;
 }
 
+static void audio_failed(xiaozhi_client_t *client)
+{
+    if (g_audio_running.exchange(false)) xiaozhi_ws_wake(&client->ws);
+}
+
+// Only the playback worker owns the PCM. Never block teardown in drain.
+static bool drain_playback(snd_pcm_t *pcm)
+{
+    if (snd_pcm_nonblock(pcm, 1) < 0) return false;
+    const auto deadline = get_current_time_ms() + 1500;
+    while (g_audio_running && !g_playback_flush_pending && get_current_time_ms() < deadline) {
+        int rc = snd_pcm_drain(pcm);
+        if (rc == 0) return true;
+        if (rc != -EAGAIN && rc != -EINTR) return false;
+        usleep(10000);
+    }
+    return false;
+}
+
 /* 当本轮 TTS 硬件播放真正排空后调用：决定立即续播还是进入 4 秒追问窗 */
 static void on_tts_playback_drained(xiaozhi_client_t *client, unsigned turn)
 {
@@ -348,16 +373,14 @@ static void on_tts_playback_drained(xiaozhi_client_t *client, unsigned turn)
     if (music) {
         if (g_bt_streaming)
             printf("[Audio] Music active, skipping follow-up window\n");
-        client->listening = 0;
-        client->state = XIAOZHI_STATE_WS_CONNECTED;
+        xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
         release_audio_focus_now();
         ipc_send_status_to_ui("等待唤醒...");
         return;
     }
 
     /* 普通问答结束：开启 4 秒 Silero VAD 短追问窗口，超时无追问则自动恢复原音乐 */
-    client->listening = 1;
-    client->state = XIAOZHI_STATE_WS_CONNECTED;
+    xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
     ipc_send_status_to_ui("可继续追问 (4s)...");
     printf("[Audio] TTS 播报排空完毕，开启 4 秒免唤醒追问窗...\n");
 }
@@ -376,10 +399,9 @@ static void *audio_play_thread(void *arg)
 
     while (g_audio_running)
     {
-        if (g_playback_flush_pending) {
+        if (g_playback_flush_pending.exchange(0)) {
             jitter_len = 0;
             g_aec_far_len = 0;
-            g_playback_flush_pending = 0;
             if (pcm_handle) {
                 snd_pcm_drop(pcm_handle.get());
                 set_amplifier(1);
@@ -407,11 +429,18 @@ static void *audio_play_thread(void *arg)
                     }
                     jitter_len = 0;
                     /* 关键底线：等待硬件 FIFO 播完尾音 -> 先关功放防爆音 -> 立即释放声卡 */
-                    snd_pcm_drain(pcm_handle.get());
+                    if (!drain_playback(pcm_handle.get())) {
+                        snd_pcm_drop(pcm_handle.get());
+                        if (g_audio_running && !g_playback_flush_pending) {
+                            fprintf(stderr, "[Audio/Play] PCM drain failed or timed out\n");
+                            audio_failed(client);
+                        }
+                    }
                     set_amplifier(1);
                     pcm_handle.reset();
                     g_aec_far_len = 0;
                 }
+                if (!g_audio_running || g_playback_flush_pending) continue;
                 std::lock_guard guard(turn_lock);
                 on_tts_playback_drained(client, playback.turn);
             }
@@ -420,8 +449,11 @@ static void *audio_play_thread(void *arg)
 
         if (g_playback_flush_pending || !dialogue.snapshot().speaking()) continue;
         if (!pcm_handle) {
-            if (!g_focus_held)
-                acquire_audio_focus_and_flush_mic();
+            if (!g_focus_held && !acquire_audio_focus_and_flush_mic(client)) {
+                xiaozhi_audio_abort_and_release_focus(client, "音频焦点获取失败");
+                continue;
+            }
+            if (g_playback_flush_pending || !dialogue.snapshot().speaking()) continue;
 
             pcm_handle.reset(open_play_on_demand(&actual_channels, &bytes_per_frame));
             if (!pcm_handle) {
@@ -542,16 +574,18 @@ static snd_pcm_t *open_capture_fallback(unsigned int *out_channels, unsigned int
     return NULL;
 }
 
+int xiaozhi_audio_running(void) { return g_audio_running.load(); }
+
 static void *audio_record_thread(void *arg)
 {
-    (void)arg;
+    auto *client = static_cast<xiaozhi_client_t *>(arg);
 
     unsigned int cap_channels = 3;
     unsigned int mic_ch_idx   = 2;
     Pcm capture_handle(open_capture_fallback(&cap_channels, &mic_ch_idx), snd_pcm_close);
     if (!capture_handle) {
         fprintf(stderr, "[Audio/Record] 录音设备打开失败\n");
-        g_audio_running = 0;
+        audio_failed(client);
         return NULL;
     }
 
@@ -595,7 +629,7 @@ static void *audio_record_thread(void *arg)
                 }
                 if (!capture_handle) {
                     fprintf(stderr, "[Audio/Record] 采集设备重开失败，录音线程退出\n");
-                    g_audio_running = 0;
+                    audio_failed(client);
                     break;
                 }
                 mic_framer_rb.clear();
@@ -687,6 +721,13 @@ static void *audio_record_thread(void *arg)
     return NULL;
 }
 
+static void send_failed(xiaozhi_client_t *client)
+{
+    xiaozhi_ws_discard_audio(&client->ws);
+    xiaozhi_send_abort(client);
+    xiaozhi_audio_abort_and_release_focus(client, "语音发送失败，已恢复待机");
+}
+
 static void *audio_process_thread(void *arg)
 {
     xiaozhi_client_t *client = (xiaozhi_client_t *)arg;
@@ -733,8 +774,7 @@ static void *audio_process_thread(void *arg)
             if (g_vad_engine)
                 vad_clear(g_vad_engine);
 
-            client->listening = 1;
-            client->state = XIAOZHI_STATE_LISTENING;
+            xiaozhi_set_state(client, XIAOZHI_STATE_LISTENING);
             silence_frames = 0;
             speech_started_in_turn = 0;
             sustained_voice_frames = 0;
@@ -742,7 +782,10 @@ static void *audio_process_thread(void *arg)
             preroll_count = 0;
             g_last_voice_time = get_current_time_ms();
 
-            xiaozhi_start_listen(client, duplex ? "realtime" : "auto");
+            if (xiaozhi_start_listen(client, duplex ? "realtime" : "auto") < 0) {
+                send_failed(client);
+                continue;
+            }
             ipc_send_status_to_ui("正在聆听，请说话...");
             printf("[Audio] 问候播完，已开启实时语音拾音\n");
             continue;
@@ -789,7 +832,6 @@ static void *audio_process_thread(void *arg)
             g_playback_flush_pending = 1;
             xiaozhi_audio_clear_play_buffer();
             g_last_voice_time = get_current_time_ms();
-            client->listening = 1;
             guard.unlock();
             printf("[Duplex] interrupt turn=%u preroll=%d bt=%d\n", turn, preroll_count, g_bt_streaming.load());
             int failed = xiaozhi_send_voice_abort(client) < 0 ||
@@ -803,7 +845,7 @@ static void *audio_process_thread(void *arg)
             speech_started_in_turn = 1;
             observed_turn = 0;
             barge_utterance = !failed;
-            if (failed) xiaozhi_audio_abort_and_release_focus(client, "语音打断失败，已恢复待机");
+            if (failed) send_failed(client);
             else ipc_send_status_to_ui("正在聆听...");
             continue;
         }
@@ -880,13 +922,23 @@ static void *audio_process_thread(void *arg)
                     for (int w = 0; w < 75 && g_audio_running && xiaozhi_ws_state(&client->ws) != WS_STATE_READY; w++)
                         usleep(20 * 1000);
 
-                    if (!g_audio_running || !dialogue.wake(get_current_time_ms())) continue;
+                    if (!g_audio_running) continue;
+                    if (xiaozhi_ws_state(&client->ws) != WS_STATE_READY) {
+                        ipc_send_status_to_ui("网络未就绪，请稍后唤醒");
+                        continue;
+                    }
+                    if (!dialogue.wake(get_current_time_ms())) continue;
                     g_turn_focus_policy = FOCUS_RESUME_AUTO;
                     xiaozhi_audio_clear_play_buffer();
                     g_playback_flush_pending = 1;
-                    xiaozhi_ws_flush_queue(&client->ws);
+                    xiaozhi_ws_discard_audio(&client->ws);
 
-                    acquire_audio_focus_and_flush_mic();
+                    if (!acquire_audio_focus_and_flush_mic(client)) {
+                        xiaozhi_audio_abort_and_release_focus(client, "音频焦点获取失败");
+                        continue;
+                    }
+                    std::unique_lock guard(turn_lock);
+                    if (!g_focus_held || dialogue.snapshot().phase != Phase::AwaitGreeting) continue;
 
                     /* 发送标准协议 listen detect，服务端 ~300ms 即刻回复“我在！”问候音，
                      * 问候播完后由 on_tts_playback_drained 自动切入流式聆听 */
@@ -897,9 +949,12 @@ static void *audio_process_thread(void *arg)
                     preroll_head = 0;
                     preroll_count = 0;
 
-                    client->listening = 0;
-                    client->state = XIAOZHI_STATE_PROCESSING;
-                    xiaozhi_send_listen_detect(client, KWS_DETECT_TEXT);
+                    xiaozhi_set_state(client, XIAOZHI_STATE_PROCESSING);
+                    if (xiaozhi_send_listen_detect(client, KWS_DETECT_TEXT) < 0) {
+                        guard.unlock();
+                        send_failed(client);
+                        continue;
+                    }
 
                     kws_engine_reset(g_kws_engine);
                     ipc_send_status_to_ui("在呢，请稍候...");
@@ -960,16 +1015,21 @@ static void *audio_process_thread(void *arg)
                     speech_started_in_turn = 1;
 
                     printf("\n[VAD] 追问窗捕获人声，补发 %d 帧预卷并开启新一轮云端对话！\n", preroll_count);
-                    xiaozhi_start_listen(client, duplex ? "realtime" : "auto");
-                    client->state = XIAOZHI_STATE_LISTENING;
+                    if (xiaozhi_start_listen(client, duplex ? "realtime" : "auto") < 0) {
+                        send_failed(client);
+                        continue;
+                    }
+                    xiaozhi_set_state(client, XIAOZHI_STATE_LISTENING);
                     ipc_send_status_to_ui("正在聆听...");
 
                     int start_idx = (preroll_head - preroll_count + PREROLL_FRAMES) % PREROLL_FRAMES;
                     for (int k = 0; k < preroll_count; k++) {
                         int idx = (start_idx + k) % PREROLL_FRAMES;
                         int enc = xiaozhi_opus_encode(&g_opus_instance, preroll_pcm[idx], opus_buffer, 1024);
-                        if (enc > 0)
-                            xiaozhi_ws_send_binary(&client->ws, opus_buffer, (size_t)enc);
+                        if (enc <= 0 || xiaozhi_ws_send_binary(&client->ws, opus_buffer, (size_t)enc) < 0) {
+                            send_failed(client);
+                            break;
+                        }
                     }
                     preroll_head = 0;
                     preroll_count = 0;
@@ -978,13 +1038,13 @@ static void *audio_process_thread(void *arg)
                     if (dialogue.snapshot().phase == Phase::FollowUp) {
                         const auto deadline = current.since + FOLLOWUP_VAD_GUARD_MS + FOLLOWUP_WINDOW_MS;
                         if (now >= deadline) {
+                            std::lock_guard guard(turn_lock);
                             if (!dialogue.expireFollowUp(now, FOLLOWUP_VAD_GUARD_MS + FOLLOWUP_WINDOW_MS)) continue;
                             printf("[Audio] 4 秒追问窗结束无新语音，归还音频焦点恢复放歌\n");
                             last_shown_cd_sec = -1;
                             preroll_head = 0;
                             preroll_count = 0;
-                            client->listening = 0;
-                            client->state = XIAOZHI_STATE_WS_CONNECTED;
+                            xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
                             if (g_kws_engine)
                                 kws_engine_reset(g_kws_engine);
                             if (g_vad_engine)
@@ -1026,11 +1086,14 @@ static void *audio_process_thread(void *arg)
                     printf("[VAD] endpoint frames=%d\n", endpoint);
                     if (!dialogue.endpoint(get_current_time_ms())) continue;
                     g_last_voice_time = get_current_time_ms();
-                    client->state = XIAOZHI_STATE_PROCESSING;
+                    xiaozhi_set_state(client, XIAOZHI_STATE_PROCESSING);
                     silence_frames = 0;
                     speech_started_in_turn = 0;
 
-                    xiaozhi_stop_listen(client);
+                    if (xiaozhi_stop_listen(client) < 0) {
+                        send_failed(client);
+                        continue;
+                    }
                     ipc_send_status_to_ui("思考中...");
                     continue;
                 }
@@ -1044,8 +1107,9 @@ static void *audio_process_thread(void *arg)
                 }
 
                 int encoded_bytes = xiaozhi_opus_encode(&g_opus_instance, process_buffer, opus_buffer, 1024);
-                if (encoded_bytes > 0)
-                    xiaozhi_ws_send_binary(&client->ws, opus_buffer, (size_t)encoded_bytes);
+                if (encoded_bytes <= 0 ||
+                    xiaozhi_ws_send_binary(&client->ws, opus_buffer, (size_t)encoded_bytes) < 0)
+                    send_failed(client);
             }
         }
     }
@@ -1147,7 +1211,7 @@ int xiaozhi_audio_start_threads(xiaozhi_client_t *client)
     if (record_worker.joinable()) return -1;
     g_audio_running = true;
     try {
-        record_worker = std::thread(audio_record_thread, nullptr);
+        record_worker = std::thread(audio_record_thread, client);
         play_worker = std::thread(audio_play_thread, client);
         process_worker = std::thread(audio_process_thread, client);
     } catch (const std::system_error &error) {
@@ -1202,7 +1266,7 @@ int xiaozhi_audio_mark_tts_start(int sentence)
 void xiaozhi_audio_on_cloud_stt(xiaozhi_client_t *client)
 {
     if (!dialogue.transcript(get_current_time_ms())) return;
-    if (client) client->state = XIAOZHI_STATE_PROCESSING;
+    if (client) xiaozhi_set_state(client, XIAOZHI_STATE_PROCESSING);
     ipc_send_status_to_ui("思考中...");
 }
 
@@ -1223,8 +1287,7 @@ void xiaozhi_audio_abort_and_release_focus(xiaozhi_client_t *client, const char 
     g_record_buffer.clear();
 
     if (client) {
-        client->listening = 0;
-        client->state = XIAOZHI_STATE_WS_CONNECTED;
+        xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
     }
     release_audio_focus_now();
     if (ui_reason)

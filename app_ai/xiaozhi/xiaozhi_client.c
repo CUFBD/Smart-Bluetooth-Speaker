@@ -15,7 +15,7 @@ extern volatile const char *g_debug_marker;
  * 真正崩溃时由 main.c 的 crash_handler 统一把 g_debug_marker 与调用栈落盘。 */
 #define DBG(x)                                                                 \
   do {                                                                         \
-    g_debug_marker = x;                                                        \
+    __atomic_store_n(&g_debug_marker, x, __ATOMIC_RELAXED); \
   } while (0)
 #include "xiaozhi_iot.h"
 #include "xiaozhi_message.h"
@@ -56,7 +56,7 @@ static size_t write_callback(void *ptr, size_t size, size_t nmemb,
 // ============== 初始化 ==============
 int xiaozhi_init(xiaozhi_client_t *client) {
   memset(client, 0, sizeof(xiaozhi_client_t));
-  client->state = XIAOZHI_STATE_IDLE;
+  xiaozhi_set_state(client, XIAOZHI_STATE_IDLE);
 
   extern xiaozhi_client_t *g_client_instance;
   g_client_instance = client;
@@ -81,7 +81,7 @@ int xiaozhi_activate(xiaozhi_client_t *client) {
   char *response = NULL;
   int ret = -1;
 
-  client->state = XIAOZHI_STATE_ACTIVATING;
+  xiaozhi_set_state(client, XIAOZHI_STATE_ACTIVATING);
 
   get_mac_address(client->mac_addr, sizeof(client->mac_addr));
   xiaozhi_config_get_uuid(client->uuid, sizeof(client->uuid), client->mac_addr);
@@ -127,8 +127,8 @@ int xiaozhi_activate(xiaozhi_client_t *client) {
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
@@ -138,7 +138,6 @@ int xiaozhi_activate(xiaozhi_client_t *client) {
     long http_code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     printf("[Client] HTTP状态码: %ld\n", http_code);
-    printf("[Client] 激活响应: %s\n", response);
 
     cJSON *resp = cJSON_Parse(response);
     if (resp) {
@@ -149,7 +148,7 @@ int xiaozhi_activate(xiaozhi_client_t *client) {
         if (code && code->valuestring && strlen(code->valuestring) > 0) {
           strncpy(client->activation_code, code->valuestring,
                   sizeof(client->activation_code) - 1);
-          client->state = XIAOZHI_STATE_WAITING_ACTIVATION;
+          xiaozhi_set_state(client, XIAOZHI_STATE_WAITING_ACTIVATION);
           ret = 1;
           cJSON_Delete(resp);
           goto cleanup;
@@ -163,7 +162,7 @@ int xiaozhi_activate(xiaozhi_client_t *client) {
         if (token && token->valuestring && strlen(token->valuestring) > 0) {
           strncpy(client->ws_token, token->valuestring,
                   sizeof(client->ws_token) - 1);
-          client->state = XIAOZHI_STATE_ACTIVATED;
+          xiaozhi_set_state(client, XIAOZHI_STATE_ACTIVATED);
           ret = 0;
           xiaozhi_config_save_token(client->ws_token);
         }
@@ -173,7 +172,7 @@ int xiaozhi_activate(xiaozhi_client_t *client) {
   } else {
     printf("[Client] 激活失败: %s (code=%d)\n", curl_easy_strerror(res),
            (int)res);
-    client->state = XIAOZHI_STATE_ERROR;
+    xiaozhi_set_state(client, XIAOZHI_STATE_ERROR);
   }
 
 cleanup:
@@ -207,104 +206,57 @@ int xiaozhi_send_hello(xiaozhi_client_t *client) {
   return ret;
 }
 
-// ============== Listen Start ==============
-int xiaozhi_start_listen(xiaozhi_client_t *client, const char *mode) {
-  DBG("start_listen:enter");
+// All dialogue controls use one session snapshot. Never queue partial JSON.
+static int send_control(xiaozhi_client_t *client, const char *state,
+                        const char *key, const char *value) {
+  char sid[sizeof(client->session_id)];
+  xiaozhi_copy_session(client, sid, sizeof(sid));
   cJSON *root = cJSON_CreateObject();
-  DBG("start_listen:cJSON_create");
-  cJSON_AddStringToObject(root, "session_id", client->session_id);
-  cJSON_AddStringToObject(root, "type", "listen");
-  cJSON_AddStringToObject(root, "state", "start");
-  cJSON_AddStringToObject(root, "mode", mode ? mode : "manual");
-
-  char *s = cJSON_PrintUnformatted(root);
-  DBG("start_listen:json_done");
-  cJSON_Delete(root);
-
-  if (!s) {
-    printf("[Client] JSON serialize failed\n");
+  if (!root || !cJSON_AddStringToObject(root, "session_id", sid) ||
+      !cJSON_AddStringToObject(root, "type", state ? "listen" : "abort") ||
+      (state && !cJSON_AddStringToObject(root, "state", state)) ||
+      (key && !cJSON_AddStringToObject(root, key, value))) {
+    cJSON_Delete(root);
     return -1;
   }
-  printf("[Client] 发送 listen start: %s\n", s);
-  fflush(stdout);
-  DBG("start_listen:before_ws_send");
-  int ret = xiaozhi_ws_send_text(&client->ws, s);
-  DBG("start_listen:after_ws_send");
-  free(s);
-  client->listening = 1;
-  client->state = XIAOZHI_STATE_LISTENING;
+  char *text = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  if (!text) return -1;
+  int ret = xiaozhi_ws_send_control(&client->ws, text);
+  free(text);
+  printf("[Client] %s %s queued=%d\n", state ? state : "abort",
+         value && key && !strcmp(key, "mode") ? value : "", ret >= 0);
+  return ret;
+}
+
+int xiaozhi_start_listen(xiaozhi_client_t *client, const char *mode) {
+  DBG("start_listen:enter");
+  int ret = send_control(client, "start", "mode", mode ? mode : "manual");
+  if (ret >= 0) xiaozhi_set_state(client, XIAOZHI_STATE_LISTENING);
   DBG("start_listen:done");
   return ret;
 }
 
-
-// ============== Listen Stop ==============
 int xiaozhi_stop_listen(xiaozhi_client_t *client) {
-
-  cJSON *root = cJSON_CreateObject();
-  cJSON_AddStringToObject(root, "session_id", client->session_id);
-  cJSON_AddStringToObject(root, "type", "listen");
-  cJSON_AddStringToObject(root, "state", "stop");
-
-  char *s = cJSON_PrintUnformatted(root);
-  cJSON_Delete(root);
-
-  printf("[Client] 发送 listen stop: %s\n", s);
-  int ret = xiaozhi_ws_send_text(&client->ws, s);
-  free(s);
-
-
-  return ret;
+  return send_control(client, "stop", NULL, NULL);
 }
 
-// 中止消息
-static int send_abort_reason(xiaozhi_client_t *client, const char *reason);
 int xiaozhi_send_voice_abort(xiaozhi_client_t *client) {
-  return send_abort_reason(client, "voice_detected");
+  return send_control(client, NULL, "reason", "voice_detected");
 }
+
 int xiaozhi_send_abort(xiaozhi_client_t *client) {
-  return send_abort_reason(client, "wake_word_detected");
-}
-static int send_abort_reason(xiaozhi_client_t *client, const char *reason) {
-  cJSON *root = cJSON_CreateObject();
-  cJSON_AddStringToObject(root, "session_id", client->session_id);
-  cJSON_AddStringToObject(root, "type", "abort");
-  cJSON_AddStringToObject(root, "reason", reason);
-
-  char *s = cJSON_PrintUnformatted(root);
-  cJSON_Delete(root);
-
-  printf("[Client] 发送 abort: %s\n", s);
-  int ret = xiaozhi_ws_send_text(&client->ws, s);
-  free(s);
-
-  return ret;
+  return send_control(client, NULL, "reason", "wake_word_detected");
 }
 
-// 唤醒词检测
-int xiaozhi_send_listen_detect(xiaozhi_client_t *client,
-                               const char *wake_word) {
-
-  cJSON *root = cJSON_CreateObject();
-  cJSON_AddStringToObject(root, "session_id", client->session_id);
-  cJSON_AddStringToObject(root, "type", "listen");
-  cJSON_AddStringToObject(root, "state", "detect");
-  cJSON_AddStringToObject(root, "text", wake_word);
-
-  char *s = cJSON_PrintUnformatted(root);
-  cJSON_Delete(root);
-
-  printf("[Client] 发送 listen detect: %s\n", s);
-  int ret = xiaozhi_ws_send_text(&client->ws, s);
-  free(s);
-
-  return ret;
+int xiaozhi_send_listen_detect(xiaozhi_client_t *client, const char *wake_word) {
+  return send_control(client, "detect", "text", wake_word);
 }
 
 // ============== 连接就绪 ==============
 void xiaozhi_on_ws_ready(xiaozhi_client_t *client) {
   printf("[Client] WebSocket就绪, 发送hello...\n");
-  client->state = XIAOZHI_STATE_WS_CONNECTED;
+  xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
   if (client->callbacks.on_state_change) {
     client->callbacks.on_state_change(XIAOZHI_STATE_WS_CONNECTED);
   }

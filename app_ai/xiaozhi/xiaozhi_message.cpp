@@ -11,6 +11,7 @@ extern "C" {
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <mutex>
 
 extern "C" {
 #include "xiaozhi_audio.h"
@@ -45,6 +46,14 @@ message_handler_t lookup(std::string_view type) {
         if (route.type == type) return route.handle;
     return nullptr;
 }
+}
+
+// Only the WS service thread writes the session. Audio producers take a copy.
+static std::mutex session_lock;
+
+void xiaozhi_copy_session(const xiaozhi_client_t *client, char *dst, size_t size) {
+    std::lock_guard lock(session_lock);
+    snprintf(dst, size, "%s", client->session_id);
 }
 
 void xiaozhi_message_init(void) { extensions.fill({}); }
@@ -98,7 +107,10 @@ void xiaozhi_on_ws_state(ws_state_t state) {
   extern xiaozhi_client_t *g_client_instance;
   if (!g_client_instance) return;
   if (state == WS_STATE_CONNECTED) {
-    g_client_instance->session_id[0] = '\0';
+    {
+      std::lock_guard lock(session_lock);
+      g_client_instance->session_id[0] = '\0';
+    }
     xiaozhi_on_ws_ready(g_client_instance);
   } else if (state == WS_STATE_ERROR)
     xiaozhi_audio_abort_and_release_focus(g_client_instance, "网络重连中...");
@@ -114,6 +126,7 @@ static void handle_hello_message(xiaozhi_client_t *client, cJSON *json) {
   if (xiaozhi_ws_state(&client->ws) != WS_STATE_HELLO_SENT) return;
   cJSON *session_id = cJSON_GetObjectItemCaseSensitive(json, "session_id");
   if (session_id && session_id->valuestring) {
+    std::lock_guard lock(session_lock);
     strncpy(client->session_id, session_id->valuestring,
             sizeof(client->session_id) - 1);
     client->session_id[sizeof(client->session_id) - 1] = 0;
@@ -162,7 +175,7 @@ static void handle_tts_message(xiaozhi_client_t *client, cJSON *json) {
 
   if (strcmp(state->valuestring, "start") == 0 ||
       strcmp(state->valuestring, "sentence_start") == 0) {
-    client->state = XIAOZHI_STATE_SPEAKING;
+    xiaozhi_set_state(client, XIAOZHI_STATE_SPEAKING);
 
     if (strcmp(state->valuestring, "sentence_start") == 0 && text &&
         text->valuestring && strlen(text->valuestring) > 0 &&
@@ -170,23 +183,22 @@ static void handle_tts_message(xiaozhi_client_t *client, cJSON *json) {
       client->callbacks.on_llm(text->valuestring, NULL);
     }
     if (client->callbacks.on_state_change)
-      client->callbacks.on_state_change(client->state);
+      client->callbacks.on_state_change(xiaozhi_get_state(client));
   } else if (strcmp(state->valuestring, "stop") == 0) {
     /* 安全底线：仅通知网络端 TTS 结束，由播放线程播完缓冲并 drain
      * 后再关闭声卡及进入追问窗 */
     xiaozhi_audio_notify_tts_eof(client);
   } else if (strcmp(state->valuestring, "sentence_end") == 0) {
-    if (xiaozhi_audio_is_speaking()) client->state = XIAOZHI_STATE_SPEAKING;
+    if (xiaozhi_audio_is_speaking()) xiaozhi_set_state(client, XIAOZHI_STATE_SPEAKING);
   }
 }
 
 static void handle_listen_message(xiaozhi_client_t *client, cJSON *json) {
   cJSON *state = cJSON_GetObjectItemCaseSensitive(json, "state");
   if (state && state->valuestring && strcmp(state->valuestring, "start") == 0) {
-    client->listening = 1;
-    client->state = XIAOZHI_STATE_LISTENING;
+    xiaozhi_set_state(client, XIAOZHI_STATE_LISTENING);
     if (client->callbacks.on_state_change)
-      client->callbacks.on_state_change(client->state);
+      client->callbacks.on_state_change(xiaozhi_get_state(client));
   }
 }
 
