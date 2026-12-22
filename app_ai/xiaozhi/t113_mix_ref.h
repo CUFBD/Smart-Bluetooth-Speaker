@@ -97,6 +97,8 @@ static int mix_local_pair(int ctl, int id)
 static int mix_align(mix_ref_t *m, size_t pending)
 {
     char buf[512];
+    int start;
+    char *hw;
     int id = shmget(MIX_KEY, 1, 0400);
     if (id < 0) goto fail;
     if (!m->sum || m->id != id) {
@@ -114,17 +116,17 @@ static int mix_align(mix_ref_t *m, size_t pending)
             !strstr(buf, "access: MMAP_INTERLEAVED\n")) goto fail;
         void *p = shmat(id, NULL, SHM_RDONLY);
         if (p == (void *)-1) goto fail;
-        m->sum = p;
+        m->sum = (const volatile int32_t *)p;
         m->id = id;
         m->cursor = -1;
     }
     if (!mix_read_info(DMIX_PCM "status", buf) || !strstr(buf, "state: RUNNING")) goto fail;
-    char *hw = strstr(buf, "hw_ptr");
+    hw = strstr(buf, "hw_ptr");
     unsigned long long pos;
     if (!hw || sscanf(hw, "hw_ptr : %llu", &pos) != 1) goto fail;
     /* Keep a continuous sample clock across 512-sample reads. Leave 20 ms
      * lead for the adaptive filter and tolerate two DMA periods of jitter. */
-    int start = ((int)(pos % MIX_FRAMES) + MIX_FRAMES + 960 -
+    start = ((int)(pos % MIX_FRAMES) + MIX_FRAMES + 960 -
                  (int)(pending * 3 % MIX_FRAMES)) % MIX_FRAMES;
     mix_track(m, start);
     return 1;

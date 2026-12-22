@@ -319,8 +319,9 @@ cleanup:
     g_running = 0;
     if (g_ipc_rx_started)
         pthread_join(g_ipc_rx_th, NULL);
-    xiaozhi_destroy(&g_client);
+    /* Audio workers may still send WebSocket frames until joined. */
     xiaozhi_audio_destroy();
+    xiaozhi_destroy(&g_client);
     ipc_destroy();
     curl_global_cleanup();
     return exit_code;

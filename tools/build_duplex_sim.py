@@ -3,8 +3,8 @@ from pathlib import Path
 import subprocess, shlex, re
 root = Path(__file__).resolve().parents[1]
 src = root / 'app_ai/xiaozhi'
-code = (src/'xiaozhi_audio.c').read_text()
-anchor = '            rb_write(&g_record_buffer, (uint8_t *)clean_10ms, bytes_10ms);'
+code = (src/'xiaozhi_audio.cpp').read_text()
+anchor = '            g_record_buffer.write((uint8_t *)clean_10ms, bytes_10ms);'
 assert code.count(anchor)==1
 code = code.replace(anchor, r"""
             /* Keep speaker/AEC timing; replace every captured sample before KWS or uplink. */
@@ -29,13 +29,13 @@ code = code.replace(anchor, r"""
                 printf("[Sim] done=%d\n",phase);
             }
 """ + anchor)
-Path('duplex_sim.c').write_text(code)
+Path('duplex_sim.cpp').write_text(code)
 d = Path('CMakeFiles/app_ai.dir')
 flags = (d/'flags.make').read_text()
 args = shlex.split((d/'link.txt').read_text())
-cc = args[0].replace('g++','gcc')
-opts = sum([shlex.split(re.search('^C_'+k+' = (.*)$', flags, re.M)[1]) for k in ('DEFINES','INCLUDES','FLAGS')],[])
-subprocess.run([cc,*opts,'-I'+str(src),'-c','duplex_sim.c','-o','duplex_sim.o'],check=True)
-args[args.index('CMakeFiles/app_ai.dir/xiaozhi/xiaozhi_audio.c.o')]='duplex_sim.o'
+cc = args[0]
+opts = sum([shlex.split(re.search('^CXX_'+k+' = (.*)$', flags, re.M)[1]) for k in ('DEFINES','INCLUDES','FLAGS')],[])
+subprocess.run([cc,*opts,'-I'+str(src),'-c','duplex_sim.cpp','-o','duplex_sim.o'],check=True)
+args[args.index('CMakeFiles/app_ai.dir/xiaozhi/xiaozhi_audio.cpp.o')]='duplex_sim.o'
 args[args.index('-o')+1]='duplex_sim'
 subprocess.run(args+['-s'],check=True)

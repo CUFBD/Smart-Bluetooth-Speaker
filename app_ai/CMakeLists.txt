@@ -15,7 +15,7 @@ set(XIAOZHI_SOURCES
     xiaozhi/xiaozhi_opus.c
     xiaozhi/xiaozhi_message.c
     xiaozhi/xiaozhi_config.c
-    xiaozhi/xiaozhi_audio.c
+    xiaozhi/xiaozhi_audio.cpp
     xiaozhi/aec_wrapper.cpp
     xiaozhi/vad_wrapper.cpp
     kws/kws_tflm.cpp
