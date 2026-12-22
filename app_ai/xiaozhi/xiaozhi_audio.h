@@ -14,7 +14,7 @@ void xiaozhi_audio_finish_turn(xiaozhi_client_t *client);
 void xiaozhi_audio_check_turn_timeout(xiaozhi_client_t *client);
 
 /* 新增：按需持卡、音频焦点状态机、防误触及一键唤醒协同接口 */
-void xiaozhi_audio_mark_tts_start(void);
+int xiaozhi_audio_mark_tts_start(int sentence);
 void xiaozhi_audio_notify_tts_eof(xiaozhi_client_t *client);
 void xiaozhi_audio_on_cloud_stt(xiaozhi_client_t *client);
 void xiaozhi_audio_abort_and_release_focus(xiaozhi_client_t *client, const char *ui_reason);
@@ -25,6 +25,6 @@ void xiaozhi_audio_set_focus_policy(int policy);
 void xiaozhi_audio_focus_keepalive(void);
 
 
-extern volatile int g_is_speaking;
+int xiaozhi_audio_is_speaking(void);
 
 #endif // XIAOZHI_AUDIO_H

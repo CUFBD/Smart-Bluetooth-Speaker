@@ -341,24 +341,6 @@ void xiaozhi_ws_service(xiaozhi_ws_t *ws)
             ws->last_ping_time = now;
         }
 
-        extern time_t g_wait_response_time;
-        extern int g_last_elapsed;
-        if (g_wait_response_time > 0)
-        {
-            int elapsed = (int)(now - g_wait_response_time);
-            if (elapsed != g_last_elapsed && elapsed <= 5) {
-                printf("[WS] 等待云端响应: %d 秒\n", elapsed);
-                g_last_elapsed = elapsed;
-            }
-            if (elapsed >= 5) {
-                printf("[WS] 服务器 5 秒未响应(未说话或空语音)，释放音频焦点并恢复待机\n");
-                g_wait_response_time = 0;
-                g_last_elapsed = -1;
-                extern xiaozhi_client_t *g_client_instance;
-                if (g_client_instance)
-                    xiaozhi_audio_abort_and_release_focus(g_client_instance, "没听到声音，已恢复待机");
-            }
-        }
     }
 
     lws_service(ws->context, 10);

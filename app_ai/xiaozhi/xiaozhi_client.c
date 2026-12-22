@@ -237,8 +237,6 @@ int xiaozhi_start_listen(xiaozhi_client_t *client, const char *mode) {
   return ret;
 }
 
-time_t g_wait_response_time = 0;
-int g_last_elapsed = -1; // 全局变量，方便在取消等待时重置
 
 // ============== Listen Stop ==============
 int xiaozhi_stop_listen(xiaozhi_client_t *client) {
@@ -255,7 +253,6 @@ int xiaozhi_stop_listen(xiaozhi_client_t *client) {
   int ret = xiaozhi_ws_send_text(&client->ws, s);
   free(s);
 
-  g_wait_response_time = time(NULL);
 
   return ret;
 }

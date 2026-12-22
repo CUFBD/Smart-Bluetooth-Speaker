@@ -32,7 +32,6 @@ xiaozhi_client_t *g_client_instance = &g_client;
 
 volatile const char *g_debug_marker = "START";
 static _Atomic int g_running = 1;
-int g_ignore_audio = 0;
 
 static pthread_t g_ipc_rx_th;
 static int g_ipc_rx_started = 0;

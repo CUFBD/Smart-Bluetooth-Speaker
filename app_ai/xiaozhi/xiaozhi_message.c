@@ -12,9 +12,6 @@
 #include "xiaozhi_mcp_local.h"
 #include "xiaozhi_message.h"
 
-extern int g_ignore_audio;
-extern time_t g_wait_response_time;
-extern int g_last_elapsed;
 
 #define MAX_HANDLERS 16
 
@@ -93,7 +90,7 @@ void xiaozhi_on_ws_text(const char *data, size_t len) {
 
 void xiaozhi_on_ws_binary(const uint8_t *data, size_t len) {
   extern xiaozhi_client_t *g_client_instance;
-  if (g_client_instance && !g_ignore_audio &&
+  if (g_client_instance && xiaozhi_audio_is_speaking() &&
       g_client_instance->callbacks.on_audio)
     g_client_instance->callbacks.on_audio(data, len);
 }
@@ -120,8 +117,6 @@ static void handle_hello_message(xiaozhi_client_t *client, cJSON *json) {
 }
 
 static void handle_stt_message(xiaozhi_client_t *client, cJSON *json) {
-  g_wait_response_time = 0;
-  g_last_elapsed = -1;
 
   cJSON *text = cJSON_GetObjectItem(json, "text");
   cJSON *is_final = cJSON_GetObjectItem(json, "is_final");
@@ -145,24 +140,20 @@ static void handle_llm_message(xiaozhi_client_t *client, cJSON *json) {
 }
 
 static void handle_tts_message(xiaozhi_client_t *client, cJSON *json) {
-  g_wait_response_time = 0;
-  g_last_elapsed = -1;
 
   cJSON *state = cJSON_GetObjectItem(json, "state");
   cJSON *text = cJSON_GetObjectItem(json, "text");
   if (!state || !state->valuestring)
     return;
 
-  /* Ignore late sentence/stop events from an interrupted reply. */
-  if (!g_is_speaking && strcmp(state->valuestring, "start") != 0 &&
-      (g_ignore_audio || strcmp(state->valuestring, "sentence_start") != 0))
-    return;
+  int sentence = strcmp(state->valuestring, "sentence_start") == 0;
+  if (sentence || strcmp(state->valuestring, "start") == 0) {
+    if (!xiaozhi_audio_mark_tts_start(sentence)) return;
+  } else if (!xiaozhi_audio_is_speaking()) return;
   printf("\n*** TTS: state=%s ***\n", state->valuestring);
 
   if (strcmp(state->valuestring, "start") == 0 ||
       strcmp(state->valuestring, "sentence_start") == 0) {
-    xiaozhi_audio_mark_tts_start();
-    g_ignore_audio = 0;
     client->state = XIAOZHI_STATE_SPEAKING;
 
     if (strcmp(state->valuestring, "sentence_start") == 0 && text &&
@@ -177,7 +168,7 @@ static void handle_tts_message(xiaozhi_client_t *client, cJSON *json) {
      * 后再关闭声卡及进入追问窗 */
     xiaozhi_audio_notify_tts_eof(client);
   } else if (strcmp(state->valuestring, "sentence_end") == 0) {
-    if (g_is_speaking) client->state = XIAOZHI_STATE_SPEAKING;
+    if (xiaozhi_audio_is_speaking()) client->state = XIAOZHI_STATE_SPEAKING;
   }
 }
 
@@ -204,7 +195,6 @@ static void handle_iot_message(xiaozhi_client_t *client, cJSON *json) {
 }
 
 static void handle_error_message(xiaozhi_client_t *client, cJSON *json) {
-  g_ignore_audio = 0;
   cJSON *code = cJSON_GetObjectItem(json, "code");
   cJSON *message = cJSON_GetObjectItem(json, "message");
   printf("\n!!! ERROR: code=%d, msg=%s !!!\n", code ? code->valueint : 0,

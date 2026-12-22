@@ -13,14 +13,14 @@ code = code.replace(anchor, r"""
             static FILE *clip;
             memset(clean_10ms, 0, bytes_10ms);
             if (!phase && g_client_instance && g_client_instance->ws.state == WS_STATE_READY && ++ticks >= 150) {
-                g_post_greeting_listen_pending = 1;
+                dialogue.wake(get_current_time_ms());
                 phase = 1; ticks = 0;
             }
-            if (phase == 1 && g_cloud_stream_active && ++ticks >= 40) {
+            if (phase == 1 && dialogue.snapshot().phase == Phase::Listening && ++ticks >= 40) {
                 clip = fopen("/tmp/xz-duplex/ask.pcm","rb"); phase = 2;
                 printf("[Sim] ask\n");
             }
-            if (phase == 3 && g_is_speaking && g_mix_active && ++ticks >= 300) {
+            if (phase == 3 && dialogue.snapshot().interruptible() && __atomic_load_n(&g_mix_active, __ATOMIC_ACQUIRE) && ++ticks >= 300) {
                 clip = fopen("/tmp/xz-duplex/interrupt.pcm","rb"); phase = 4;
                 printf("[Sim] interrupt\n");
             }
