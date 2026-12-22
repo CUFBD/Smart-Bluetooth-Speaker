@@ -4,12 +4,13 @@ import subprocess, shlex, re, sys
 root = Path(__file__).resolve().parents[1]
 src = root / 'app_ai/xiaozhi'
 code = (src/'xiaozhi_audio.cpp').read_text()
-anchor = '            g_record_buffer.write((uint8_t *)clean_10ms, bytes_10ms);'
+anchor = "            if (reference_ok && (playback.interruptible() || playback.phase == Phase::FollowUp)) {"
 assert code.count(anchor)==1
 code = code.replace(anchor, r"""
             /* Keep speaker/AEC timing; replace every captured sample before KWS or uplink. */
             extern xiaozhi_client_t *g_client_instance;
             static int phase, ticks;
+            static const bool follow = getenv("XZ_SIM_FOLLOW") != nullptr;
             static uint64_t wake_ms;
             static FILE *clip;
             memset(clean_10ms, 0, bytes_10ms);
@@ -24,9 +25,11 @@ code = code.replace(anchor, r"""
                 clip = fopen("/tmp/xz-duplex/ask.pcm","rb"); phase = 2;
                 printf("[Sim] ask\n");
             }
-            if (phase == 3 && dialogue.snapshot().interruptible() && __atomic_load_n(&g_mix_active, __ATOMIC_ACQUIRE) && ++ticks >= 300) {
+            const bool ready = follow ? playback.phase == Phase::FollowUp :
+                playback.interruptible() && reference_ok;
+            if (phase == 3 && ready && ++ticks >= (follow ? 650 : 300)) {
                 clip = fopen("/tmp/xz-duplex/interrupt.pcm","rb"); phase = 4;
-                printf("[Sim] interrupt\n");
+                puts(follow ? "[Sim] follow-up after 6.5 s" : "[Sim] interrupt");
             }
             if (clip && fread(clean_10ms, sizeof(short), 160, clip) < 160) {
                 fclose(clip); clip = NULL; phase++; ticks = 0;

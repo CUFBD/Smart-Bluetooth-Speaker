@@ -83,17 +83,23 @@ public:
         state_.phase = state_.phase == Phase::Greeting ? Phase::GreetingDrain : Phase::Draining;
         return true;
     }
-    bool drained(unsigned turn, bool music, uint64_t now) {
+    bool drained(unsigned turn, bool finish, uint64_t now) {
         std::lock_guard lock(mutex_);
         if (turn != state_.turn || !state_.draining()) return false;
         if (state_.phase == Phase::GreetingDrain) enter(Phase::Ready, now);
-        else enter(music ? Phase::Idle : Phase::FollowUp, now);
+        else enter(finish ? Phase::Idle : Phase::FollowUp, now);
         return true;
     }
     bool interrupt(unsigned turn, uint64_t now) {
         std::lock_guard lock(mutex_);
         if (turn != state_.turn || !state_.interruptible()) return false;
         enter(Phase::Listening, now);
+        return true;
+    }
+    bool retryTranscript(uint64_t now) {
+        std::lock_guard lock(mutex_);
+        if (state_.phase != Phase::AwaitTranscript || !state_.expired(now, 5000)) return false;
+        enter(Phase::FollowUp, now);
         return true;
     }
     bool expireFollowUp(uint64_t now, uint64_t duration) {

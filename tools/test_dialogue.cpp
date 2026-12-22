@@ -47,5 +47,24 @@ int main() {
     if (!won) assert(d.listen(P::FollowUp, 13100));
     d.reset();
     assert(!d.endpoint(14000) && !d.drained(fourth, false, 14000));
+    // No dead zone at the start, during a long reply, or in its tail.
+    for (unsigned offset : {0u, 60000u, 120000u}) {
+        assert(d.startTts(1000, false));
+        auto t = d.snapshot().turn;
+        if (offset == 120000) assert(d.stopTts(t));
+        assert(d.interrupt(t, 1000 + offset));
+        assert(!d.drained(t, false, 1001 + offset));
+        assert(d.endpoint(2000 + offset));
+        assert(!d.retryTranscript(6999 + offset));
+        assert(d.retryTranscript(7000 + offset));
+        assert(!d.expireFollowUp(16999 + offset, 10000));
+        assert(d.listen(P::FollowUp, 16999 + offset));
+        assert(d.transcript(17000 + offset));
+        assert(!d.retryTranscript(23000 + offset));
+    }
+    assert(d.startTts(30000, false));
+    auto longTurn = d.snapshot().turn;
+    assert(d.stopTts(longTurn) && d.drained(longTurn, false, 150000));
+    assert(d.listen(P::FollowUp, 158000));
     puts("PASS dialogue: greeting, STT, timeout, stale drain, barge-in, music, follow-up, reset");
 }

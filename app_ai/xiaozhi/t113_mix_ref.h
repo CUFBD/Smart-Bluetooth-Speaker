@@ -68,7 +68,8 @@ rebase:
 }
 
 /* dmix can keep its sum segment across a PCM reopen with a new control
- * segment. In that case require both writable ALSA mappings in this process.
+ * segment. Check the actual PCM owner too: during music-only playback
+ * app_bt owns both writable mappings and app_ai has no playback handle.
  * Our own read-only AEC attachment must never qualify. */
 static int mix_mapping(const char *line, int key, int id)
 {
@@ -78,9 +79,9 @@ static int mix_mapping(const char *line, int key, int id)
            mapped_id == id && mapped_key == (unsigned)key;
 }
 
-static int mix_local_pair(int ctl, int id)
+static int mix_pair_in(const char *path, int ctl, int id)
 {
-    FILE *maps = fopen("/proc/self/maps", "r");
+    FILE *maps = fopen(path, "r");
     if (!maps) return 0;
     char line[256];
     int control = 0, sum = 0;
@@ -94,13 +95,36 @@ static int mix_local_pair(int ctl, int id)
     return control && sum;
 }
 
+static int mix_verified_pair(int ctl, int id, const char *status)
+{
+    char path[48];
+    int pid;
+    const char *owner = strstr(status, "owner_pid");
+    if (owner && sscanf(owner, "owner_pid : %d", &pid) == 1 && pid > 0) {
+        snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+        if (mix_pair_in(path, ctl, id)) return 1;
+    }
+    return mix_pair_in("/proc/self/maps", ctl, id);
+}
+
+static int mix_start(unsigned long long pos, size_t pending)
+{
+    // Read one completed 20 ms DMA period behind playback. Reading
+    // ahead can pick up the previous wrap before dmix fills the slot.
+    return ((int)(pos % MIX_FRAMES) + 2 * MIX_FRAMES - 960 -
+            (int)(pending * 3 % MIX_FRAMES)) % MIX_FRAMES;
+}
+
 static int mix_align(mix_ref_t *m, size_t pending)
 {
     char buf[512];
-    int start;
     char *hw;
     int id = shmget(MIX_KEY, 1, 0400);
-    if (id < 0) goto fail;
+    if (id < 0 || !mix_read_info(DMIX_PCM "status", buf) ||
+        !strstr(buf, "state: RUNNING")) goto fail;
+    hw = strstr(buf, "hw_ptr");
+    unsigned long long pos;
+    if (!hw || sscanf(hw, "hw_ptr : %llu", &pos) != 1) goto fail;
     if (!m->sum || m->id != id) {
         struct shmid_ds ds, control;
         int ctl = shmget(MIX_KEY - 1, 1, 0400);
@@ -108,7 +132,7 @@ static int mix_align(mix_ref_t *m, size_t pending)
         if (ctl < 0 || shmctl(ctl, IPC_STAT, &control) || control.shm_segsz != 488 ||
             shmctl(id, IPC_STAT, &ds) || ds.shm_perm.cuid != geteuid() ||
             control.shm_perm.cuid != geteuid() ||
-            (ds.shm_cpid != control.shm_cpid && !mix_local_pair(ctl, id)) ||
+            (ds.shm_cpid != control.shm_cpid && !mix_verified_pair(ctl, id, buf)) ||
             ds.shm_segsz != MIX_FRAMES * 2 * sizeof(int32_t) ||
             !mix_read_info(DMIX_PCM "hw_params", buf) ||
             !strstr(buf, "format: S16_LE\n") || !strstr(buf, "channels: 2\n") ||
@@ -120,15 +144,7 @@ static int mix_align(mix_ref_t *m, size_t pending)
         m->id = id;
         m->cursor = -1;
     }
-    if (!mix_read_info(DMIX_PCM "status", buf) || !strstr(buf, "state: RUNNING")) goto fail;
-    hw = strstr(buf, "hw_ptr");
-    unsigned long long pos;
-    if (!hw || sscanf(hw, "hw_ptr : %llu", &pos) != 1) goto fail;
-    /* Keep a continuous sample clock across 512-sample reads. Leave 20 ms
-     * lead for the adaptive filter and tolerate two DMA periods of jitter. */
-    start = ((int)(pos % MIX_FRAMES) + MIX_FRAMES + 960 -
-                 (int)(pending * 3 % MIX_FRAMES)) % MIX_FRAMES;
-    mix_track(m, start);
+    mix_track(m, mix_start(pos, pending));
     return 1;
 fail:
     mix_close(m);

@@ -3,12 +3,28 @@
 
 int main(void)
 {
+    assert(mix_start(960, 0) == 0);
+    assert(mix_start(0, 512) == MIX_FRAMES - 960 - 1536);
+    assert(mix_start(0, 2559) == MIX_FRAMES - 957);
+    assert(mix_start(2 * MIX_FRAMES + 960, 512) == MIX_FRAMES - 1536);
     const char *sum = "b4430000-b443f000 rw-s 00000000 00:01 22 /SYSV00000458 (deleted)";
     assert(mix_mapping(sum, MIX_KEY, 22));
     assert(!mix_mapping(sum, MIX_KEY, 23));
     assert(!mix_mapping(sum, MIX_KEY - 1, 22));
     assert(!mix_mapping("0-1 r--s 00000000 00:01 22 /SYSV00000458", MIX_KEY, 22));
     assert(!mix_mapping("0-1 rw-s 00000000 00:01 22 /tmp/file", MIX_KEY, 22));
+    FILE *maps = tmpfile();
+    assert(maps);
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fileno(maps));
+    fprintf(maps, "%s\n", sum);
+    fflush(maps);
+    assert(!mix_pair_in(path, 21, 22));
+    fprintf(maps, "0-1 rw-s 00000000 00:01 21 /SYSV00000457 (deleted)\n");
+    fflush(maps);
+    assert(mix_pair_in(path, 21, 22));
+    assert(!mix_pair_in(path, 23, 22));
+    fclose(maps);
     int32_t buf[MIX_FRAMES * 2] = {0};
     int16_t out[160];
     mix_ref_t m = {.sum = buf, .cursor = MIX_FRAMES - 1};

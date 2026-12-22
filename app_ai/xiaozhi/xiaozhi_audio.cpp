@@ -2,7 +2,7 @@
 /**
  * @file xiaozhi_audio.cpp
  * @brief T113 语音引擎核心：ALSA 播放按需开闭(含 drain 防吞尾字)、蓝牙暂停后录音回声抽干、
- *        放歌期动态热词防误触、4 秒追问窗自动续播与全异常出口焦点释放闭环
+ *        放歌期动态热词防误触、10 秒追问窗自动续播与全异常出口焦点释放闭环
  */
 
 #include <alsa/asoundlib.h>
@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "audio_ring.hpp"
+#include "barge_guard.hpp"
 #include "dialogue.hpp"
 #include <atomic>
 #include <memory>
@@ -41,19 +42,19 @@ extern "C" {
 #define MIC_FRAMER_BUFFER_CAPACITY 32768
 #define TTS_VAD_GUARD_MS          600
 #define FOLLOWUP_VAD_GUARD_MS     150
-#define FOLLOWUP_WINDOW_MS        4000
+#define FOLLOWUP_WINDOW_MS        10000
 #define ENGINE_IDLE_RESET_MS      60000
 #define VAD_SILENCE_THRESHOLD     120
-/* 拆分两阶段端点：开口前最多等 65 帧 (3.9s)；开口后仅等 5 帧 (300ms + Silero 300ms ≈ 600ms) 立即截断回答 */
+/* 60 ms frames. Allow a short pause inside an ordinary request. */
 #define VAD_WAIT_SPEECH_FRAMES    65
-#define VAD_END_SILENCE_FRAMES    5
+#define VAD_END_SILENCE_FRAMES    9
 #define PREROLL_FRAMES            8
 
 /* 远场唤醒灵敏度与蓝牙放歌防误触双档阈值 */
 #define KWS_CUTOFF_NORMAL         0.78f
 #define KWS_WINDOW_NORMAL         4
-#define KWS_CUTOFF_BT_MUSIC       0.67f
-#define KWS_WINDOW_BT_MUSIC       4
+#define KWS_CUTOFF_BT_MUSIC       0.62f
+#define KWS_WINDOW_BT_MUSIC       3
 
 static AudioRing<AUDIO_PLAY_BUFFER_CAPACITY> g_audio_buffer;
 static AudioRing<AUDIO_RECORD_BUFFER_CAPACITY> g_record_buffer{true};
@@ -126,7 +127,7 @@ static int is_tts_playback_guard_active(void)
     return g_tts_stop_time > 0 && (now - g_tts_stop_time) < guard_ms;
 }
 
-static int audio_frame_has_activity(const int16_t *pcm, size_t samples)
+static int audio_frame_has_activity(const int16_t *pcm, size_t samples, unsigned threshold = VAD_SILENCE_THRESHOLD)
 {
     if (!pcm || samples == 0)
         return 0;
@@ -135,7 +136,7 @@ static int audio_frame_has_activity(const int16_t *pcm, size_t samples)
         int32_t s = pcm[i];
         sum += (uint32_t)(s < 0 ? -s : s);
     }
-    return (sum / samples) >= VAD_SILENCE_THRESHOLD;
+    return (sum / samples) >= threshold;
 }
 
 /* ======== 音频焦点抢占与释放闭环 ======== */
@@ -241,6 +242,7 @@ static void release_audio_focus_now(void)
 /* ======== ALSA 播放与 AEC 参考流 ======== */
 #include "t113_mix_ref.h"
 static int g_mix_active;
+static std::atomic<unsigned> near_voice_turn{0};
 static int16_t g_aec_far_buf[160];
 static size_t  g_aec_far_len = 0;
 
@@ -334,25 +336,28 @@ static void audio_failed(xiaozhi_client_t *client)
 }
 
 // Only the playback worker owns the PCM. Never block teardown in drain.
-static bool drain_playback(snd_pcm_t *pcm)
+static int drain_playback(snd_pcm_t *pcm)
 {
-    if (snd_pcm_nonblock(pcm, 1) < 0) return false;
+    int rc = snd_pcm_nonblock(pcm, 1);
+    if (rc < 0) return rc;
     const auto deadline = get_current_time_ms() + 1500;
     while (g_audio_running && !g_playback_flush_pending && get_current_time_ms() < deadline) {
-        int rc = snd_pcm_drain(pcm);
-        if (rc == 0) return true;
-        if (rc != -EAGAIN && rc != -EINTR) return false;
+        if (snd_pcm_state(pcm) == SND_PCM_STATE_SETUP) return 0;
+        rc = snd_pcm_drain(pcm);
+        // dmix can finish between the state check and this nonblocking retry.
+        if (rc == -EBADFD && snd_pcm_state(pcm) == SND_PCM_STATE_SETUP) return 0;
+        if (rc != -EAGAIN && rc != -EINTR) return rc;
         usleep(10000);
     }
-    return false;
+    return -ETIMEDOUT;
 }
 
-/* 当本轮 TTS 硬件播放真正排空后调用：决定立即续播还是进入 4 秒追问窗 */
+/* 当本轮 TTS 硬件播放真正排空后调用：决定立即续播还是进入 10 秒追问窗 */
 static void on_tts_playback_drained(xiaozhi_client_t *client, unsigned turn)
 {
     const auto now = get_current_time_ms();
-    const bool music = g_bt_streaming || g_turn_focus_policy != FOCUS_RESUME_AUTO;
-    if (!dialogue.drained(turn, music, now)) return;
+    const bool media_command = g_turn_focus_policy != FOCUS_RESUME_AUTO;
+    if (!dialogue.drained(turn, media_command, now)) return;
     g_tts_stop_time = now;
     g_tts_last_audio_time = 0;
     g_capture_drain_pending = 1;
@@ -369,20 +374,19 @@ static void on_tts_playback_drained(xiaozhi_client_t *client, unsigned turn)
         return;
     }
 
-    /* 放歌期间不把歌词当成免唤醒追问，播报结束立即恢复音乐音量。 */
-    if (music) {
-        if (g_bt_streaming)
-            printf("[Audio] Music active, skipping follow-up window\n");
+    // Respect explicit playback commands immediately. A background
+    // stream alone must not end the conversation.
+    if (media_command) {
         xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
         release_audio_focus_now();
         ipc_send_status_to_ui("等待唤醒...");
         return;
     }
 
-    /* 普通问答结束：开启 4 秒 Silero VAD 短追问窗口，超时无追问则自动恢复原音乐 */
+    /* 普通问答结束：开启 10 秒本地 VAD 短追问窗口，超时无追问则自动恢复原音乐 */
     xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
-    ipc_send_status_to_ui("可继续追问 (4s)...");
-    printf("[Audio] TTS 播报排空完毕，开启 4 秒免唤醒追问窗...\n");
+    ipc_send_status_to_ui("可继续追问 (10s)...");
+    printf("[Audio] TTS 播报排空完毕，开启 10 秒免唤醒追问窗...\n");
 }
 
 static void *audio_play_thread(void *arg)
@@ -429,12 +433,13 @@ static void *audio_play_thread(void *arg)
                     }
                     jitter_len = 0;
                     /* 关键底线：等待硬件 FIFO 播完尾音 -> 先关功放防爆音 -> 立即释放声卡 */
-                    if (!drain_playback(pcm_handle.get())) {
+                    const int rc = drain_playback(pcm_handle.get());
+                    if (rc < 0) {
+                        // The next TTS opens a new PCM. Do not restart capture or lose follow-up.
+                        if (g_audio_running && !g_playback_flush_pending)
+                            fprintf(stderr, "[Audio/Play] drain rc=%d state=%d, dropping tail\n",
+                                    rc, snd_pcm_state(pcm_handle.get()));
                         snd_pcm_drop(pcm_handle.get());
-                        if (g_audio_running && !g_playback_flush_pending) {
-                            fprintf(stderr, "[Audio/Play] PCM drain failed or timed out\n");
-                            audio_failed(client);
-                        }
                     }
                     set_amplifier(1);
                     pcm_handle.reset();
@@ -591,6 +596,7 @@ static void *audio_record_thread(void *arg)
 
     constexpr int frames_per_read = 512;
     mix_ref_t mix = {0};
+    BargeGuard barge;
     const int disable_mix = getenv("XZ_DISABLE_MIX_AEC") != NULL;
     unsigned peaks[3] = {0}, clipped = 0, samples = 0;
     /* 按最大 3 通道预分配采集缓冲，支持设备热恢复时在 3ch 与 1ch 间无缝切换 */
@@ -671,7 +677,8 @@ static void *audio_record_thread(void *arg)
         int16_t clean_10ms[160];
         const size_t bytes_10ms = 160 * sizeof(int16_t);
 
-        int tts = dialogue.snapshot().speaking();
+        const auto playback = dialogue.snapshot();
+        int tts = playback.speaking();
         int active = g_bt_streaming || tts;
         int mixed = 0;
         if (g_aec_engine && active && !disable_mix) {
@@ -687,11 +694,13 @@ static void *audio_record_thread(void *arg)
         }
         while (g_audio_running && mic_framer_rb.size() >= bytes_10ms) {
             mic_framer_rb.read((uint8_t *)frame_10ms, bytes_10ms, 10);
+            int16_t render[160];
+            bool reference_ok = false;
             if (mixed) {
-                int16_t render[160];
                 mix_frame(&mix, render);
                 aec_process_far_end(g_aec_engine, render, 160);
-                (void)aec_process_near_end(g_aec_engine, frame_10ms, clean_10ms, 160, 20);
+                // T113 measured ~800 samples from this dmix cursor to MIC3.
+                reference_ok = aec_process_near_end(g_aec_engine, frame_10ms, clean_10ms, 160, 50) == 0;
                 for (int i = 0; i < 160; ++i) {
                     mix.raw += frame_10ms[i] * frame_10ms[i];
                     mix.clean += clean_10ms[i] * clean_10ms[i];
@@ -707,6 +716,13 @@ static void *audio_record_thread(void *arg)
             else
                 memcpy(clean_10ms, frame_10ms, bytes_10ms);
 
+            // Only gate interruption. Keep the pre-roll and normal capture intact.
+            if (reference_ok && (playback.interruptible() || playback.phase == Phase::FollowUp)) {
+                near_voice_turn = barge.update(playback.turn, render, clean_10ms) ? playback.turn : 0;
+            } else if (barge.turn) {
+                barge = {};
+                near_voice_turn = 0;
+            }
             g_record_buffer.write((uint8_t *)clean_10ms, bytes_10ms);
         }
     }
@@ -747,7 +763,6 @@ static void *audio_process_thread(void *arg)
     const int duplex = !getenv("XZ_DISABLE_DUPLEX");
     int barge_utterance = 0;
     unsigned observed_turn = 0;
-    uint64_t barge_ready = 0;
     printf("[Duplex] enabled=%d\n", duplex);
     int idle_engines_reset = 0;
     int last_shown_cd_sec = -1;
@@ -809,23 +824,22 @@ static void *audio_process_thread(void *arg)
                 vad_clear(g_vad_engine);
                 preroll_head = preroll_count = sustained_voice_frames = 0;
                 speech_started_in_turn = silence_frames = 0;
-                barge_ready = get_current_time_ms() + 360;
             }
-            if (get_current_time_ms() < barge_ready || actual_frames != OPUS_FRAME_SIZE ||
-                !__atomic_load_n(&g_mix_active, __ATOMIC_ACQUIRE)) {
-                sustained_voice_frames = preroll_count = preroll_head = 0;
-                continue;
-            }
+            if (actual_frames != OPUS_FRAME_SIZE) continue;
             memcpy(preroll_pcm[preroll_head], process_buffer, opus_bytes);
             preroll_head = (preroll_head + 1) % PREROLL_FRAMES;
             if (preroll_count < PREROLL_FRAMES) ++preroll_count;
             vad_process_audio(g_vad_engine, process_buffer, actual_frames);
             int voiced = vad_is_speech_detected(g_vad_engine);
             vad_pop(g_vad_engine);
-            if (voiced && audio_frame_has_activity(process_buffer, actual_frames))
+            // Keep listening through sentence gaps and the final hardware drain.
+            const auto last = g_tts_last_audio_time.load();
+            const bool quiet = !g_bt_streaming && !__atomic_load_n(&g_mix_active, __ATOMIC_ACQUIRE) &&
+                !g_audio_buffer.size() && (!last || get_current_time_ms() > last + 350);
+            if (voiced && audio_frame_has_activity(process_buffer, actual_frames, 160))
                 ++sustained_voice_frames;
             else sustained_voice_frames = 0;
-            if (sustained_voice_frames < (g_bt_streaming ? 3 : 2)) continue;
+            if (sustained_voice_frames < 3 || (!quiet && near_voice_turn != turn)) continue;
             std::unique_lock guard(turn_lock);
             if (!dialogue.interrupt(turn, get_current_time_ms())) continue;
             g_tts_stop_time = g_tts_last_audio_time = 0;
@@ -887,7 +901,7 @@ static void *audio_process_thread(void *arg)
                 int bt_now = g_bt_streaming ? 1 : 0;
                 if (bt_now != last_bt_kws_state) {
                     last_bt_kws_state = bt_now;
-                    kws_engine_set_economy(g_kws_engine, bt_now && !getenv("XZ_KWS_FULL_RATE"));
+                    kws_engine_set_economy(g_kws_engine, bt_now && getenv("XZ_KWS_ECONOMY") != nullptr && !getenv("XZ_KWS_FULL_RATE"));
                     kws_engine_set_sensitivity(
                         g_kws_engine,
                         bt_now ? KWS_CUTOFF_BT_MUSIC : KWS_CUTOFF_NORMAL,
@@ -961,7 +975,7 @@ static void *audio_process_thread(void *arg)
                 }
             }
         }
-        /* ======== 模式 B：云端推流拾音 & 4 秒追问窗本地 VAD 监听 ======== */
+        /* ======== 模式 B：云端推流拾音 & 10 秒追问窗本地 VAD 监听 ======== */
         else
         {
             idle_engines_reset = 0;
@@ -1006,7 +1020,9 @@ static void *audio_process_thread(void *arg)
                 else
                     sustained_voice_frames = 0;
 
-                if (!g_bt_streaming && sustained_voice_frames >= 1 &&
+                const bool follow_voice = !g_bt_streaming ? sustained_voice_frames >= 1 :
+                    (turn && near_voice_turn == turn && sustained_voice_frames >= 3);
+                if (follow_voice &&
                     dialogue.listen(Phase::FollowUp, get_current_time_ms())) {
                     sustained_voice_frames = 0;
                     last_shown_cd_sec = -1;
@@ -1040,7 +1056,7 @@ static void *audio_process_thread(void *arg)
                         if (now >= deadline) {
                             std::lock_guard guard(turn_lock);
                             if (!dialogue.expireFollowUp(now, FOLLOWUP_VAD_GUARD_MS + FOLLOWUP_WINDOW_MS)) continue;
-                            printf("[Audio] 4 秒追问窗结束无新语音，归还音频焦点恢复放歌\n");
+                            printf("[Audio] 10 秒追问窗结束无新语音，归还音频焦点恢复放歌\n");
                             last_shown_cd_sec = -1;
                             preroll_head = 0;
                             preroll_count = 0;
@@ -1053,7 +1069,7 @@ static void *audio_process_thread(void *arg)
                             ipc_send_status_to_ui("等待唤醒...");
                         } else {
                             int rem_sec = (int)((deadline - now + 999ULL) / 1000ULL);
-                            if (rem_sec != last_shown_cd_sec && rem_sec >= 1 && rem_sec <= 4) {
+                            if (rem_sec != last_shown_cd_sec && rem_sec >= 1 && rem_sec <= FOLLOWUP_WINDOW_MS / 1000) {
                                 last_shown_cd_sec = rem_sec;
                                 char st[64];
                                 snprintf(st, sizeof(st), "可继续追问 (%ds)...", rem_sec);
@@ -1314,8 +1330,15 @@ void xiaozhi_audio_check_turn_timeout(xiaozhi_client_t *client)
 
     const auto current = dialogue.snapshot();
     if (!client) return;
-    if ((current.phase == Phase::AwaitTranscript && current.expired(now, 5000)) ||
-        (current.phase == Phase::Thinking && current.expired(now, 30000))) {
+    if (current.phase == Phase::AwaitTranscript) {
+        std::lock_guard guard(turn_lock);
+        if (!dialogue.retryTranscript(now)) return;
+        xiaozhi_set_state(client, XIAOZHI_STATE_WS_CONNECTED);
+        ipc_send_status_to_ui("没听清，可继续追问 (10s)...");
+        printf("[Audio] No transcript, reopening local follow-up window\n");
+        return;
+    }
+    if (current.phase == Phase::Thinking && current.expired(now, 30000)) {
         xiaozhi_audio_abort_and_release_focus(client, "响应超时，已恢复待机");
         return;
     }
